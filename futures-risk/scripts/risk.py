@@ -32,6 +32,8 @@ JOURNAL_CSV_NAME = "实盘流水.csv"
 AUDIT_MD_NAME = "_实盘归因总览.md"
 
 VALID_STRATEGIES = ("趋势波段", "震荡反转", "事件驱动")
+VALID_SOURCES = ("有宏观/预案支撑", "纯裸K无观点")
+VALID_LOG_SOURCES = ("有宏观/预案支撑", "纯裸K无观点", "未标注")
 VALID_DIRECTIONS = ("LONG", "SHORT")
 VALID_LOG_TIERS = ("normal", "a_plus", "reversal")
 VALID_LEAK_TAGS = ("无", "滑点穿损", "手动移损", "手痒早平", "上头连开", "假破扫损", "其他")
@@ -39,6 +41,7 @@ CSV_COLUMNS = (
     "date",
     "symbol",
     "direction",
+    "source",
     "strategy",
     "tier",
     "risk_pct",
@@ -71,6 +74,63 @@ def _percentile(sorted_vals: list[float], q: float) -> float:
     return sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac
 
 
+def _evaluate_tier1_status(
+    rows: list[dict[str, Any]],
+    today: dt.date,
+    strategy: str | None = None,
+) -> dict[str, Any]:
+    """Unified Tier-0 -> Tier-1 eligibility check shared by trade guardrails & audit."""
+    disc_by_strat: dict[str, list[dict[str, Any]]] = {s: [] for s in VALID_STRATEGIES}
+    for r in rows:
+        if r["disciplined"] and r["strategy"] in disc_by_strat:
+            disc_by_strat[r["strategy"]].append(r)
+
+    qualifying: list[str] = []
+    strat_counts: dict[str, int] = {}
+    for s in VALID_STRATEGIES:
+        grp = disc_by_strat[s]
+        cnt = len(grp)
+        strat_counts[s] = cnt
+        if cnt >= 30:
+            exp_r = sum(x["realized_r"] for x in grp) / cnt
+            if exp_r > 0:
+                qualifying.append(s)
+
+    best_strat_disc_n = max(strat_counts.values(), default=0)
+    recent_10 = rows[-10:] if rows else []
+    recent_10_clean = len(recent_10) >= 10 and all(r["disciplined"] for r in recent_10)
+
+    no_violation_30d = True
+    for r in rows:
+        if r["disciplined"]:
+            continue
+        try:
+            rd = dt.date.fromisoformat(r["date"])
+        except Exception:
+            continue
+        if 0 <= (today - rd).days <= 30:
+            no_violation_30d = False
+            break
+
+    discipline_clean = recent_10_clean and no_violation_30d
+    if strategy is not None:
+        strat_disc_n = strat_counts.get(strategy, 0)
+        tier1_ready = (strategy in qualifying) and discipline_clean
+    else:
+        strat_disc_n = best_strat_disc_n
+        tier1_ready = bool(qualifying) and discipline_clean
+
+    return {
+        "tier_level": "TIER_1_ELIGIBLE" if tier1_ready else "TIER_0",
+        "strategy_disciplined_count": strat_disc_n,
+        "best_single_strategy_disciplined_count": best_strat_disc_n,
+        "qualifying_strategies": qualifying,
+        "recent_10_zero_violations": recent_10_clean,
+        "no_violation_last_30d": no_violation_30d,
+        "ready_for_tier1": tier1_ready,
+    }
+
+
 def _check_journal_guardrails(
     journal_dir: str,
     today: dt.date,
@@ -80,24 +140,11 @@ def _check_journal_guardrails(
     reversal: bool,
     prev_risk_pct: float | None,
 ) -> dict[str, Any]:
-    """Read 实盘流水.csv to deterministically enforce daily/weekly circuit breakers, 24h A+ lock & reversal bounds."""
+    """Read 实盘流水.csv to deterministically enforce circuit breakers, Tier-0/1 locks & reversal bounds."""
     csv_path = Path(journal_dir) / JOURNAL_CSV_NAME
-    if not csv_path.is_file():
-        return {
-            "journal_checked": False,
-            "today": today.isoformat(),
-            "today_losses": 0,
-            "today_pnl_pct": 0.0,
-            "week_pnl_pct": 0.0,
-            "had_loss_24h": False,
-            "tier_level": "TIER_0",
-            "strategy_disciplined_count": 0,
-            "resolved_prev_risk_pct": prev_risk_pct,
-            "hard_lock": None,
-            "warnings": [],
-        }
+    journal_checked = csv_path.is_file()
+    rows = _load_journal_rows(journal_dir) if journal_checked else []
 
-    rows = _load_journal_rows(journal_dir)
     yesterday = today - dt.timedelta(days=1)
     cur_iso_week = today.isocalendar()[:2]
 
@@ -105,9 +152,9 @@ def _check_journal_guardrails(
     today_pnl_pct = 0.0
     week_pnl_pct = 0.0
     had_loss_24h = False
+    had_aplus_loss_72h = False
     had_reversal_loss_today = False
     last_loss_risk_pct: float | None = None
-    disc_counts: dict[str, int] = {}
 
     for r in rows:
         try:
@@ -116,8 +163,6 @@ def _check_journal_guardrails(
             continue
         pnl_pct = r["risk_pct"] * r["realized_r"]
         is_loss = r["realized_r"] < 0
-        if r["disciplined"]:
-            disc_counts[r["strategy"]] = disc_counts.get(r["strategy"], 0) + 1
         if rd == today:
             today_pnl_pct += pnl_pct
             if is_loss:
@@ -128,11 +173,14 @@ def _check_journal_guardrails(
         if rd in (today, yesterday) and is_loss:
             had_loss_24h = True
             last_loss_risk_pct = r["risk_pct"]
+        if is_loss and r["tier"] == "a_plus" and 0 <= (today - rd).days <= 3:
+            had_aplus_loss_72h = True
         if rd.isocalendar()[:2] == cur_iso_week:
             week_pnl_pct += pnl_pct
 
-    strat_disc_n = disc_counts.get(strategy, 0) if strategy else max(disc_counts.values(), default=0)
-    tier_level = "TIER_1_ELIGIBLE" if strat_disc_n >= 30 else "TIER_0"
+    t1 = _evaluate_tier1_status(rows, today=today, strategy=strategy)
+    tier_level = t1["tier_level"]
+    strat_disc_n = t1["strategy_disciplined_count"]
 
     resolved_prev = prev_risk_pct
     if reversal and resolved_prev is None and last_loss_risk_pct is not None:
@@ -151,6 +199,21 @@ def _check_journal_guardrails(
         g_warnings.append(
             f"HARD LOCK: this week PnL is {week_pnl_pct:+.2%} (<= -6% weekly limit); PAUSE LIVE TRADING THIS WEEK"
         )
+    elif reversal and tier_level == "TIER_0":
+        hard_lock = "REJECT_TIER0_NO_REVERSAL"
+        g_warnings.append(
+            "Tier-0 (治上头期) BLOCKS immediate stop-out reversal: cool down at least 1 main-timeframe candle (4H) and evaluate as an independent normal trade"
+        )
+    elif reversal and resolved_prev is None:
+        hard_lock = "REJECT_REVERSAL_MISSING_PREV_LOSS"
+        g_warnings.append(
+            "Reversal BLOCKED: no recent stopped-out trade found in 实盘流水.csv; run `risk.py log` for the stopped-out trade first (or pass --prev-risk-pct explicitly)"
+        )
+    elif tier_norm == "a_plus" and tier_level == "TIER_1_ELIGIBLE" and had_aplus_loss_72h:
+        hard_lock = "REJECT_A_PLUS_72H_COOLDOWN_LOCK"
+        g_warnings.append(
+            "Tier-1 A+ tier BLOCKED: A+ stop-loss recorded within past 72h; downgrade to normal tier or wait out cooldown"
+        )
     elif tier_norm == "a_plus" and had_loss_24h:
         hard_lock = "REJECT_A_PLUS_24H_LOSS_LOCK"
         g_warnings.append(
@@ -159,26 +222,22 @@ def _check_journal_guardrails(
     elif tier_level == "TIER_0" and tier_norm == "a_plus" and risk_pct > 0.03 + 1e-9:
         hard_lock = "REJECT_TIER0_RISK_CAP_EXCEEDED"
         g_warnings.append(
-            f"Tier-0 (<30 disciplined trades) hard-caps A+ risk_pct at 3.00% (got {risk_pct:.2%})"
+            f"Tier-0 (<30 disciplined +EV trades or recent violation) hard-caps A+ risk_pct at 3.00% (got {risk_pct:.2%})"
         )
     elif tier_level == "TIER_0" and tier_norm == "normal" and risk_pct > 0.02 + 1e-9:
         hard_lock = "REJECT_TIER0_RISK_CAP_EXCEEDED"
         g_warnings.append(
-            f"Tier-0 (<30 disciplined trades) hard-caps normal risk_pct at 2.00% (recommended 1.00%, got {risk_pct:.2%})"
-        )
-
-    if reversal and resolved_prev is None:
-        g_warnings.append(
-            "reversal flag set but no recent stopped-out trade found in journal; pass --prev-risk-pct explicitly if needed"
+            f"Tier-0 (<30 disciplined +EV trades or recent violation) hard-caps normal risk_pct at 2.00% (recommended 1.00%, got {risk_pct:.2%})"
         )
 
     return {
-        "journal_checked": True,
+        "journal_checked": journal_checked,
         "today": today.isoformat(),
         "today_losses": today_losses,
         "today_pnl_pct": _round(today_pnl_pct, 4),
         "week_pnl_pct": _round(week_pnl_pct, 4),
         "had_loss_24h": had_loss_24h,
+        "had_aplus_loss_72h": had_aplus_loss_72h,
         "tier_level": tier_level,
         "strategy_disciplined_count": strat_disc_n,
         "resolved_prev_risk_pct": resolved_prev,
@@ -255,25 +314,70 @@ def calc_trade(
     target_dist = abs(target - entry)
     fee_dist = entry * (fee_bps / 10000.0)
     funding_dist = entry * (funding_bps_day * days / 10000.0)
-    total_cost_dist = fee_dist + funding_dist
+    # Stop side NEVER shrinks below fee_dist when receiving negative funding (never upsize on uncollected funding)
+    stop_cost_dist = fee_dist + max(0.0, funding_dist)
+    target_cost_dist = fee_dist + funding_dist
 
     raw_rr = target_dist / stop_dist
-    effective_stop = stop_dist + total_cost_dist
-    effective_target = target_dist - total_cost_dist
+    effective_stop = stop_dist + stop_cost_dist
+    effective_target = target_dist - target_cost_dist
     if effective_stop <= 0:
         raise ValueError("Effective stop distance must remain positive")
     if effective_target <= 0:
         raise ValueError("Target distance does not even cover estimated fees/funding/slippage")
 
-    effective_rr = effective_target / effective_stop
+    full_target_effective_rr = effective_target / effective_stop
     raw_breakeven = stop_dist / (target_dist + stop_dist)
-    eff_breakeven = effective_stop / (effective_target + effective_stop)
+
+    warnings: list[str] = []
+
+    # Partial TP & breakeven trail levels (supports user-defined structure --tp1 & --partial-pct)
+    ref_1_5r = entry + sgn * (1.5 * effective_stop + target_cost_dist)
+    ref_2_0r = entry + sgn * (2.0 * effective_stop + target_cost_dist)
+    be_trail_stop = entry + sgn * stop_cost_dist
+
+    exit_plan: dict[str, Any] = {
+        "partial_close_pct": _round(partial_pct, 4),
+        "breakeven_trail_stop_after_partial": _round(be_trail_stop, 4),
+    }
+    if tp1 is not None:
+        if (direction == "LONG" and tp1 <= entry) or (direction == "SHORT" and tp1 >= entry):
+            raise ValueError(f"tp1 ({tp1}) must lie on the profit side of entry ({entry}) for {direction}")
+        tp1_dist = abs(tp1 - entry)
+        tp1_net_dist = tp1_dist - target_cost_dist
+        tp1_net_r = tp1_net_dist / effective_stop
+        locked_r = tp1_net_r * partial_pct
+        blended_effective_rr = partial_pct * tp1_net_r + (1.0 - partial_pct) * full_target_effective_rr
+        if tp1_net_dist <= 0:
+            warnings.append("tp1 distance does not even cover round-trip fees/funding")
+        if tp1_dist > target_dist:
+            warnings.append(f"tp1 ({tp1}) is further than final target ({target}); verify price order")
+        if blended_effective_rr <= 0:
+            raise ValueError("Blended effective R:R after partial TP1 must remain positive")
+        effective_rr = blended_effective_rr
+        exit_plan.update(
+            {
+                "structure_tp1_price": _round(tp1, 4),
+                "tp1_net_r": _round(tp1_net_r, 3),
+                "locked_r_at_tp1": _round(locked_r, 3),
+                "blended_effective_rr": _round(blended_effective_rr, 3),
+            }
+        )
+    else:
+        effective_rr = full_target_effective_rr
+        exit_plan.update(
+            {
+                "reference_tp_at_1_5r": _round(ref_1_5r, 4),
+                "reference_tp_at_2_0r": _round(ref_2_0r, 4),
+            }
+        )
+
+    eff_breakeven = 1.0 / (1.0 + effective_rr)
 
     required_rr = max(min_rr, 2.5) if tier_norm == "a_plus" else min_rr
     gate_rr_pass = effective_rr >= required_rr
     total_cluster_risk_pct = cluster_open_risk_pct + risk_pct
-
-    warnings: list[str] = []
+    cluster_cap_pass = total_cluster_risk_pct <= 0.04 + 1e-9
 
     # Deterministic journal state-machine check (daily/weekly circuit breakers, 24h A+ lock, auto-reversal)
     journal_state: dict[str, Any] | None = None
@@ -327,9 +431,9 @@ def calc_trade(
         warnings.append(
             f"a_plus risk_pct ({risk_pct:.2%}) exceeds Tier-0 3% daily circuit-breaker cap (Tier-1 hard cap 4%)"
         )
-    if total_cluster_risk_pct > 0.04 + 1e-9:
+    if not cluster_cap_pass:
         warnings.append(
-            f"correlated same-direction exposure reaches {total_cluster_risk_pct:.2%} (>4% cap)"
+            f"HARD REJECT: correlated same-direction exposure reaches {total_cluster_risk_pct:.2%} (>4.00% hard cap)"
         )
 
     # ATR anti-noise & dynamic leverage reference
@@ -377,43 +481,9 @@ def calc_trade(
         }
 
     if not gate_rr_pass:
+        rr_label = "blended effective R:R (with partial TP1)" if tp1 is not None else "effective R:R"
         warnings.append(
-            f"effective R:R ({effective_rr:.2f}:1) is below {required_rr:.1f}:1 floor; wait for better entry or pass (never tighten stop arbitrarily)"
-        )
-
-    # Partial TP & breakeven trail levels (supports user-defined structure --tp1 & --partial-pct)
-    ref_1_5r = entry + sgn * (1.5 * effective_stop + total_cost_dist)
-    ref_2_0r = entry + sgn * (2.0 * effective_stop + total_cost_dist)
-    be_trail_stop = entry + sgn * total_cost_dist
-
-    exit_plan: dict[str, Any] = {
-        "partial_close_pct": _round(partial_pct, 4),
-        "breakeven_trail_stop_after_partial": _round(be_trail_stop, 4),
-    }
-    if tp1 is not None:
-        if (direction == "LONG" and tp1 <= entry) or (direction == "SHORT" and tp1 >= entry):
-            raise ValueError(f"tp1 ({tp1}) must lie on the profit side of entry ({entry}) for {direction}")
-        tp1_dist = abs(tp1 - entry)
-        tp1_net_dist = tp1_dist - total_cost_dist
-        tp1_net_r = tp1_net_dist / effective_stop
-        locked_r = tp1_net_r * partial_pct
-        if tp1_net_dist <= 0:
-            warnings.append("tp1 distance does not even cover round-trip fees/funding")
-        if tp1_dist > target_dist:
-            warnings.append(f"tp1 ({tp1}) is further than final target ({target}); verify price order")
-        exit_plan.update(
-            {
-                "structure_tp1_price": _round(tp1, 4),
-                "tp1_net_r": _round(tp1_net_r, 3),
-                "locked_r_at_tp1": _round(locked_r, 3),
-            }
-        )
-    else:
-        exit_plan.update(
-            {
-                "reference_tp_at_1_5r": _round(ref_1_5r, 4),
-                "reference_tp_at_2_0r": _round(ref_2_0r, 4),
-            }
+            f"{rr_label} ({effective_rr:.2f}:1) is below {required_rr:.1f}:1 floor; wait for better entry or pass (never tighten stop arbitrarily)"
         )
 
     # Optional empirical / superforecasting prob check
@@ -457,6 +527,8 @@ def calc_trade(
         verdict = hard_lock
     elif not liq_beyond_stop_pass:
         verdict = "REJECT_LIQUIDATION_INSIDE_STOP"
+    elif not cluster_cap_pass:
+        verdict = "REJECT_CLUSTER_EXPOSURE_CAP"
     elif reversal_overbet:
         verdict = "REJECT_REVERSAL_OVERBET_ABOVE_1_1X"
     elif prob_ev_fail:
@@ -499,7 +571,9 @@ def calc_trade(
             "target_pct": _round(target_dist / entry, 4),
             "funding_cost_pct": _round(funding_dist / entry, 4),
             "raw_rr": _round(raw_rr, 3),
+            "full_target_effective_rr": _round(full_target_effective_rr, 3),
             "effective_rr_after_costs": _round(effective_rr, 3),
+            "tp1_blended_rr_applied": tp1 is not None,
             "raw_breakeven_win_rate": _round(raw_breakeven, 4),
             "effective_breakeven_win_rate": _round(eff_breakeven, 4),
         },
@@ -508,6 +582,7 @@ def calc_trade(
         "gates": {
             "gate_rr_pass": gate_rr_pass,
             "liq_beyond_stop_pass": liq_beyond_stop_pass,
+            "cluster_cap_pass": cluster_cap_pass,
             "reversal_within_bounds": reversal_bounds_pass,
             "verdict": verdict,
         },
@@ -521,6 +596,7 @@ def calc_trade(
             "today_pnl_pct": journal_state["today_pnl_pct"],
             "week_pnl_pct": journal_state["week_pnl_pct"],
             "had_loss_24h": journal_state["had_loss_24h"],
+            "had_aplus_loss_72h": journal_state["had_aplus_loss_72h"],
             "tier_level": journal_state["tier_level"],
             "strategy_disciplined_count": journal_state["strategy_disciplined_count"],
         }
@@ -791,6 +867,7 @@ def _load_journal_rows(journal_dir: str) -> list[dict[str, Any]]:
                     "date": raw["date"].strip(),
                     "symbol": raw["symbol"].strip().upper(),
                     "direction": raw["direction"].strip().upper(),
+                    "source": (raw.get("source") or "未标注").strip(),
                     "strategy": raw["strategy"].strip(),
                     "tier": raw["tier"].strip().lower(),
                     "risk_pct": float(raw["risk_pct"]),
@@ -876,8 +953,8 @@ def audit_journal(
     by_strategy = {
         s: _summarize_trade_group([r for r in rows if r["strategy"] == s]) for s in VALID_STRATEGIES
     }
-    by_strategy_disc = {
-        s: _summarize_trade_group([r for r in disc_rows if r["strategy"] == s]) for s in VALID_STRATEGIES
+    by_source = {
+        src: _summarize_trade_group([r for r in rows if r["source"] == src]) for src in VALID_LOG_SOURCES
     }
     by_tier = {t: _summarize_trade_group([r for r in rows if r["tier"] == t]) for t in VALID_LOG_TIERS}
 
@@ -895,16 +972,14 @@ def audit_journal(
             "avg_r": _round(sum(x["realized_r"] for x in grp) / len(grp), 3),
         }
 
-    # Tier-0 -> Tier-1 graduation tracker & Regime wear check
-    best_strat_disc_n = max((by_strategy_disc[s].get("count", 0) for s in VALID_STRATEGIES), default=0)
-    best_strat_candidates = [
-        s
-        for s in VALID_STRATEGIES
-        if by_strategy_disc[s].get("count", 0) >= 30 and by_strategy_disc[s].get("expectancy_r", 0) > 0
-    ]
-    recent_10 = rows[-10:] if rows else []
-    recent_10_clean = len(recent_10) >= 10 and all(r["disciplined"] for r in recent_10)
-    tier1_ready = bool(best_strat_candidates) and recent_10_clean
+    # Unified Tier-0 -> Tier-1 graduation tracker & Regime wear check
+    today_d = dt.date.today()
+    t1 = _evaluate_tier1_status(rows, today=today_d, strategy=None)
+    best_strat_disc_n = t1["best_single_strategy_disciplined_count"]
+    best_strat_candidates = t1["qualifying_strategies"]
+    recent_10_clean = t1["recent_10_zero_violations"]
+    no_violation_30d = t1["no_violation_last_30d"]
+    tier1_ready = t1["ready_for_tier1"]
 
     warnings: list[str] = []
     if n < 30:
@@ -930,7 +1005,7 @@ def audit_journal(
                 f"REGIME_WEAR_WARNING: last 10 disciplined trades sum to {rec_r:+.2f}R (<= -3R); check if market shifted into choppy regime and cut frequency"
             )
 
-    today_str = dt.date.today().isoformat()
+    today_str = today_d.isoformat()
     md_path = Path(journal_dir) / AUDIT_MD_NAME
     if write_md:
         md_lines: list[str] = [
@@ -938,8 +1013,8 @@ def audit_journal(
             "",
             f"> [!note] 自动生成归因总览（最后同步：`{today_str}`）",
             f"> 数据源：`{JOURNAL_CSV_NAME}`（严禁手改本表，使用 `risk.py log` / `risk.py audit` 自动更新）",
-            f"> - **总笔数**：{n}（守纪 `{len(disc_rows)}` ｜ 违纪上头 `{len(tilt_rows)}`）｜ **复利净值**：`{eq:.4f}x` ｜ **当前回撤**：`{cur_dd:.2%}` ｜ **历史最大回撤**：`{max_dd:.2%}`",
-            f"> - **阶梯 0 → 阶梯 1 进度**：单策略最高守纪样本 `{best_strat_disc_n}/30` ｜ 最近 10 笔零违纪：`{'是' if recent_10_clean else '否'}` ｜ 升级资格：`{'已解锁' if tier1_ready else '未解锁（继续守 1% 常规档）'}`",
+            f"> - **总笔数**：{n}（守纪 `{len(disc_rows)}` ｜ 违纪上头 `{len(tilt_rows)}`）｜ **理论复利净值**：`{eq:.4f}x` ｜ **当前回撤**：`{cur_dd:.2%}` ｜ **历史最大回撤**：`{max_dd:.2%}`（注：按全额复利估算；若已按 GTO 规则高水位单向提现，以场内真实作战池余额为准）",
+            f"> - **阶梯 0 → 阶梯 1 进度**：单策略最高守纪样本 `{best_strat_disc_n}/30` ｜ 证实 +EV 策略：`{'、'.join(best_strat_candidates) if best_strat_candidates else '无'}` ｜ 近 10 笔且近 30 天零违纪：`{'是' if (recent_10_clean and no_violation_30d) else '否'}` ｜ 升级资格：`{'已解锁（允许阶梯 1 档位与合法反手）' if tier1_ready else '未解锁（继续守 1% 常规档且禁即时反手）'}`",
         ]
         if n > 0:
             md_lines.extend(
@@ -976,7 +1051,29 @@ def audit_journal(
         md_lines.extend(
             [
                 "",
-                "## 2. 执行漏水归因（滑点 / 早平 / 移损 / 上头损耗）",
+                "## 2. 按开单来源归因（有宏观/预案支撑 vs 纯裸K无观点）",
+                "",
+                "| 开单来源 | 笔数 | 胜率 | 胜率 95% 置信区间 | 期望 E[R] | 总盈亏 (R) | 均赢 / 均亏 (R) |",
+                "| --- | --- | --- | --- | --- | --- | --- |",
+            ]
+        )
+        for src in VALID_LOG_SOURCES:
+            st = by_source[src]
+            if st["count"] == 0 and src == "未标注":
+                continue
+            if st["count"] == 0:
+                md_lines.append(f"| {src} | 0 | - | - | - | - | - |")
+            else:
+                md_lines.append(
+                    f"| {src} | {st['count']} | {st['win_rate']:.1%} | {_fmt_ci(st['win_rate_ci_95'])} | "
+                    f"{st['expectancy_r']:+.3f}R | {st['total_r']:+.2f}R | "
+                    f"{st['avg_win_r']:+.2f} / {st['avg_loss_r']:.2f} |"
+                )
+
+        md_lines.extend(
+            [
+                "",
+                "## 3. 执行漏水归因（滑点 / 早平 / 移损 / 上头损耗）",
                 "",
                 "| 漏水标签 | 次数 | 累计盈亏 (R) | 单笔均值 (R) |",
                 "| --- | --- | --- | --- |",
@@ -993,22 +1090,22 @@ def audit_journal(
         md_lines.extend(
             [
                 "",
-                "## 3. 最近成交明细（最新 20 笔）",
+                "## 4. 最近成交明细（最新 20 笔）",
                 "",
-                "| 日期 | 标的 | 方向 | 策略标签 | 档位 | 风险敞口 | 计划 R:R | 实际实现 R | 守纪 | 漏水标签 | 备注 |",
-                "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+                "| 日期 | 标的 | 方向 | 开单来源 | 策略标签 | 档位 | 风险敞口 | 计划 R:R | 实际实现 R | 守纪 | 漏水标签 | 备注 |",
+                "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
             ]
         )
         if rows:
             for r in reversed(rows[-20:]):
                 safe_note = r["note"].replace("|", "/").replace("\n", " ")
                 md_lines.append(
-                    f"| {r['date']} | {r['symbol']} | {r['direction']} | {r['strategy']} | {r['tier']} | "
+                    f"| {r['date']} | {r['symbol']} | {r['direction']} | {r['source']} | {r['strategy']} | {r['tier']} | "
                     f"{r['risk_pct']:.2%} | {r['planned_rr']:.2f}:1 | {r['realized_r']:+.2f}R | "
                     f"{'是' if r['disciplined'] else '否'} | {r['leak_tag']} | {safe_note} |"
                 )
         else:
-            md_lines.append("| 暂无实盘记录 | - | - | - | - | - | - | - | - | - | - |")
+            md_lines.append("| 暂无实盘记录 | - | - | - | - | - | - | - | - | - | - | - |")
 
         md_lines.append("")
         md_path.write_text("\n".join(md_lines), encoding="utf-8")
@@ -1030,6 +1127,7 @@ def audit_journal(
             "undisciplined": tilt_summary,
         },
         "by_strategy": by_strategy,
+        "by_source": by_source,
         "by_tier": by_tier,
         "by_leak_tag": by_leak,
         "tier1_graduation": {
@@ -1037,6 +1135,7 @@ def audit_journal(
             "target_count": 30,
             "qualifying_strategies": best_strat_candidates,
             "recent_10_zero_violations": recent_10_clean,
+            "no_violation_last_30d": no_violation_30d,
             "ready_for_tier1": tier1_ready,
         },
         "warnings": warnings,
@@ -1050,6 +1149,7 @@ def log_trade(
     risk_pct: float,
     planned_rr: float,
     realized_r: float,
+    source: str = "未标注",
     disciplined: bool = True,
     leak_tag: str = "无",
     tier: str = "normal",
@@ -1065,6 +1165,8 @@ def log_trade(
     dir_norm = direction.strip().upper()
     if dir_norm not in VALID_DIRECTIONS:
         raise ValueError(f"direction must be one of {VALID_DIRECTIONS}")
+    if source not in VALID_LOG_SOURCES:
+        raise ValueError(f"source must be one of {VALID_LOG_SOURCES}")
     if strategy not in VALID_STRATEGIES:
         raise ValueError(f"strategy must be one of {VALID_STRATEGIES}")
     tier_norm = tier.strip().lower()
@@ -1080,10 +1182,44 @@ def log_trade(
     clean_note = note.replace("\r\n", " ").replace("\n", " ").strip()
 
     csv_path = _ensure_journal_csv(journal_dir)
+    # Upgrade legacy CSV header in-place if `source` column was missing
+    with csv_path.open("r", encoding="utf-8", newline="") as fh:
+        existing_header = next(csv.reader(fh), [])
+    if existing_header and "source" not in existing_header:
+        legacy_rows = _load_journal_rows(journal_dir)
+        fd, tmp_name = tempfile.mkstemp(dir=str(csv_path.parent), prefix=".tmp_csv_", suffix=".csv")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="") as out_fh:
+                w = csv.DictWriter(out_fh, fieldnames=CSV_COLUMNS)
+                w.writeheader()
+                for lr in legacy_rows:
+                    w.writerow(
+                        {
+                            "date": lr["date"],
+                            "symbol": lr["symbol"],
+                            "direction": lr["direction"],
+                            "source": lr["source"],
+                            "strategy": lr["strategy"],
+                            "tier": lr["tier"],
+                            "risk_pct": f"{lr['risk_pct']:.4f}",
+                            "planned_rr": f"{lr['planned_rr']:.3f}",
+                            "realized_r": f"{lr['realized_r']:.3f}",
+                            "disciplined": "true" if lr["disciplined"] else "false",
+                            "leak_tag": lr["leak_tag"],
+                            "note": lr["note"],
+                        }
+                    )
+            os.replace(tmp_name, csv_path)
+        except Exception:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+            raise
+
     row_dict = {
         "date": d_str,
         "symbol": sym,
         "direction": dir_norm,
+        "source": source,
         "strategy": strategy,
         "tier": tier_norm,
         "risk_pct": f"{risk_pct:.4f}",
@@ -1110,7 +1246,7 @@ def log_trade(
 
 def run_self_tests() -> None:
     """Deterministic unit tests for pure futures geometry, reversal bounds, ATR/liq & Monte Carlo."""
-    # Test 1: Pure geometry SHORT without --prob + custom structure --tp1 & --partial-pct
+    # Test 1: Pure geometry SHORT without --prob + custom structure --tp1 & --partial-pct blended R:R
     r1 = calc_trade(
         entry=81, stop=84, target=60, capital=10000, risk_pct=0.01, fee_bps=0, atr=3.0, liq=90, strategy="趋势波段",
         tp1=75, partial_pct=0.40, journal_dir=None,
@@ -1122,18 +1258,42 @@ def run_self_tests() -> None:
     assert math.isclose(r1["exit_plan"]["structure_tp1_price"], 75.0, rel_tol=1e-6)
     assert math.isclose(r1["exit_plan"]["tp1_net_r"], 2.0, rel_tol=1e-6)
     assert math.isclose(r1["exit_plan"]["locked_r_at_tp1"], 0.8, rel_tol=1e-6)
+    # Blended RR = 0.4 * 2.0 + 0.6 * 7.0 = 5.0
+    assert math.isclose(r1["geometry"]["full_target_effective_rr"], 7.0, rel_tol=1e-6)
+    assert math.isclose(r1["geometry"]["effective_rr_after_costs"], 5.0, rel_tol=1e-6)
+    assert r1["geometry"]["tp1_blended_rr_applied"] is True
     assert math.isclose(r1["sizing"]["partial_close_units"], r1["sizing"]["position_units"] * 0.40, abs_tol=1e-5)
 
-    # Test 2: Reversal bounds (0.8x-1.1x passes; >1.1x revenge martingale rejected)
+    # Test 1b: Partial TP1 drags blended R:R below 2.0 -> REJECT_LOW_RR even though full target is 2.5R
+    r1b = calc_trade(
+        entry=100, stop=95, target=112.5, tp1=105, partial_pct=0.50, fee_bps=0, journal_dir=None,
+    )
+    assert math.isclose(r1b["geometry"]["full_target_effective_rr"], 2.5, rel_tol=1e-6)
+    assert math.isclose(r1b["geometry"]["effective_rr_after_costs"], 1.75, rel_tol=1e-6)
+    assert r1b["gates"]["verdict"] == "REJECT_LOW_RR"
+
+    # Test 1c: Negative funding NEVER shrinks stop distance or pushes breakeven stop into loss territory
+    r_neg_f = calc_trade(
+        entry=100, stop=95, target=115, capital=10000, risk_pct=0.01, fee_bps=20, days=5, funding_bps_day=-10,
+        journal_dir=None,
+    )
+    # fee_dist = 0.20, stop_dist = 5.0 -> effective_stop must stay 5.20 (NOT shrink to 4.70)
+    assert math.isclose(r_neg_f["sizing"]["position_units"], 100.0 / 5.20, rel_tol=1e-5)
+    assert r_neg_f["exit_plan"]["breakeven_trail_stop_after_partial"] >= 100.20 - 1e-6
+
+    # Test 2: Reversal bounds (0.8x-1.1x passes in dry-run; >1.1x revenge martingale rejected)
     r_rev_ok = calc_trade(entry=100, stop=95, target=115, risk_pct=0.011, prev_risk_pct=0.01, fee_bps=0, journal_dir=None)
     assert r_rev_ok["gates"]["verdict"] == "PASS"
     assert r_rev_ok["reversal_check"]["within_0_8x_to_1_1x"] is True
     r_rev_bad = calc_trade(entry=100, stop=95, target=115, risk_pct=0.015, prev_risk_pct=0.01, fee_bps=0, journal_dir=None)
     assert r_rev_bad["gates"]["verdict"] == "REJECT_REVERSAL_OVERBET_ABOVE_1_1X"
 
-    # Test 3: Liquidation inside stop & low R:R / A+ floor
+    # Test 3: Liquidation inside stop, correlated exposure hard cap >4%, & low R:R / A+ floor
     r_liq = calc_trade(entry=100, stop=95, target=115, liq=96, fee_bps=0, journal_dir=None)
     assert r_liq["gates"]["verdict"] == "REJECT_LIQUIDATION_INSIDE_STOP"
+    r_cl = calc_trade(entry=100, stop=95, target=115, risk_pct=0.02, cluster_open_risk_pct=0.03, fee_bps=0, journal_dir=None)
+    assert r_cl["gates"]["verdict"] == "REJECT_CLUSTER_EXPOSURE_CAP"
+    assert r_cl["gates"]["cluster_cap_pass"] is False
     r_low = calc_trade(entry=100, stop=95, target=108, fee_bps=0, journal_dir=None)
     assert r_low["gates"]["verdict"] == "REJECT_LOW_RR"
     r_aplus = calc_trade(entry=100, stop=95, target=111, tier="a_plus", risk_pct=0.02, fee_bps=0, journal_dir=None)
@@ -1154,11 +1314,12 @@ def run_self_tests() -> None:
     assert sim_safe["drawdown_stress"]["p95_max_drawdown"] < 0.30
     assert sim_wild["drawdown_stress"]["p95_max_drawdown"] > 0.50
 
-    # Test 6: Realized futures trade journal log + attribution audit + Wilson 95% CI
+    # Test 6: Realized futures trade journal log (with source) + attribution audit + Wilson 95% CI
     with tempfile.TemporaryDirectory() as tmp:
         log_trade(
             symbol="BTCUSDT",
             direction="LONG",
+            source="有宏观/预案支撑",
             strategy="趋势波段",
             risk_pct=0.01,
             planned_rr=2.5,
@@ -1173,6 +1334,7 @@ def run_self_tests() -> None:
         log_trade(
             symbol="BTCUSDT",
             direction="SHORT",
+            source="纯裸K无观点",
             strategy="趋势波段",
             risk_pct=0.01,
             planned_rr=2.2,
@@ -1187,6 +1349,7 @@ def run_self_tests() -> None:
         res_log = log_trade(
             symbol="ETHUSDT",
             direction="LONG",
+            source="纯裸K无观点",
             strategy="震荡反转",
             risk_pct=0.02,
             planned_rr=2.0,
@@ -1201,6 +1364,8 @@ def run_self_tests() -> None:
         )
         au = res_log["audit"]
         assert au["overall"]["count"] == 3
+        assert au["by_source"]["有宏观/预案支撑"]["count"] == 1
+        assert au["by_source"]["纯裸K无观点"]["count"] == 2
         assert math.isclose(au["discipline_split"]["disciplined"]["total_r"], 1.1, abs_tol=1e-3)
         assert math.isclose(au["discipline_split"]["undisciplined"]["total_r"], -1.0, abs_tol=1e-3)
         assert au["by_leak_tag"]["上头连开"]["count"] == 1
@@ -1223,15 +1388,66 @@ def run_self_tests() -> None:
         )
         assert r_a24["gates"]["verdict"] == "REJECT_A_PLUS_24H_LOSS_LOCK"
 
-        # Auto-reversal reads previous stopped-out risk (0.02 on 12-18) when --reversal is set on 12-19
-        r_arev = calc_trade(
-            entry=100, stop=95, target=115, capital=10000, risk_pct=0.02, reversal=True, fee_bps=0,
+        # Tier-0 blocks immediate reversal!
+        r_t0_rev = calc_trade(
+            entry=100, stop=95, target=115, capital=10000, risk_pct=0.01, reversal=True, fee_bps=0,
             journal_dir=tmp, today_str="2026-12-19",
         )
-        assert r_arev["gates"]["verdict"] == "PASS"
-        assert math.isclose(r_arev["reversal_check"]["prev_risk_pct"], 0.02, rel_tol=1e-6)
+        assert r_t0_rev["gates"]["verdict"] == "REJECT_TIER0_NO_REVERSAL"
 
-    print(json.dumps({"self_test": "PASSED", "tests_run": 19}, ensure_ascii=False))
+    # Test 8: Tier-1 unlock requires 30+ disciplined +EV AND zero recent violations (negative EV stays Tier-0)
+    with tempfile.TemporaryDirectory() as tmp_neg:
+        for i in range(30):
+            log_trade(
+                symbol="BTCUSDT", direction="LONG", source="有宏观/预案支撑", strategy="趋势波段",
+                risk_pct=0.01, planned_rr=2.0, realized_r=-0.2, disciplined=True,
+                trade_date="2026-10-01", journal_dir=tmp_neg, auto_audit=False,
+            )
+        r_neg_t0 = calc_trade(
+            entry=100, stop=95, target=115, capital=10000, risk_pct=0.01, strategy="趋势波段",
+            reversal=True, fee_bps=0, journal_dir=tmp_neg, today_str="2026-12-19",
+        )
+        assert r_neg_t0["journal_guardrails"]["tier_level"] == "TIER_0"
+        assert r_neg_t0["gates"]["verdict"] == "REJECT_TIER0_NO_REVERSAL"
+
+    # Test 9: Qualified Tier-1 unlocks reversal (must have logged loss) & enforces 72h A+ stop cooldown
+    with tempfile.TemporaryDirectory() as tmp_t1:
+        for i in range(29):
+            log_trade(
+                symbol="BTCUSDT", direction="LONG", source="有宏观/预案支撑", strategy="趋势波段",
+                risk_pct=0.02, planned_rr=2.5, realized_r=1.5 if i % 2 == 0 else -1.0, disciplined=True,
+                trade_date="2026-11-01", journal_dir=tmp_t1, auto_audit=False,
+            )
+        # 30th trade: A+ stop-loss on 2026-12-17
+        log_trade(
+            symbol="BTCUSDT", direction="LONG", source="有宏观/预案支撑", strategy="趋势波段",
+            tier="a_plus", risk_pct=0.02, planned_rr=2.5, realized_r=-1.0, disciplined=True,
+            trade_date="2026-12-17", journal_dir=tmp_t1, auto_audit=False,
+        )
+        # On 2026-12-19 (2 days after A+ loss): Tier-1 A+ 72h cooldown blocks A+!
+        r_t1_72h = calc_trade(
+            entry=100, stop=95, target=120, capital=10000, risk_pct=0.03, tier="a_plus", strategy="趋势波段",
+            fee_bps=0, journal_dir=tmp_t1, today_str="2026-12-19",
+        )
+        assert r_t1_72h["journal_guardrails"]["tier_level"] == "TIER_1_ELIGIBLE"
+        assert r_t1_72h["gates"]["verdict"] == "REJECT_A_PLUS_72H_COOLDOWN_LOCK"
+
+        # On 2026-12-19 (no loss on 12-18/12-19): reversal without logged recent loss is REJECTED!
+        r_t1_rev_miss = calc_trade(
+            entry=100, stop=95, target=115, capital=10000, risk_pct=0.02, strategy="趋势波段",
+            reversal=True, fee_bps=0, journal_dir=tmp_t1, today_str="2026-12-19",
+        )
+        assert r_t1_rev_miss["gates"]["verdict"] == "REJECT_REVERSAL_MISSING_PREV_LOSS"
+
+        # On 2026-12-18 (within 24h of 12-17 loss): Tier-1 auto-reads 0.02 loss & allows 0.8x-1.1x reversal!
+        r_t1_rev_ok = calc_trade(
+            entry=100, stop=95, target=115, capital=10000, risk_pct=0.02, strategy="趋势波段",
+            reversal=True, fee_bps=0, journal_dir=tmp_t1, today_str="2026-12-18",
+        )
+        assert r_t1_rev_ok["gates"]["verdict"] == "PASS"
+        assert math.isclose(r_t1_rev_ok["reversal_check"]["prev_risk_pct"], 0.02, rel_tol=1e-6)
+
+    print(json.dumps({"self_test": "PASSED", "tests_run": 29}, ensure_ascii=False))
 
 
 def main() -> int:
@@ -1303,7 +1519,7 @@ def main() -> int:
         "--cluster-open-risk-pct",
         type=float,
         default=0.0,
-        help="Existing open same-direction risk fraction on correlated contracts (warns >4%%)",
+        help="Existing open same-direction risk fraction on correlated contracts (hard-rejects >4%%)",
     )
     p_trade.add_argument("--min-rr", type=float, default=2.0, help="Hard minimum effective R:R floor (default 2.0)")
     p_trade.add_argument("--tier", choices=["normal", "a_plus"], default="normal", help="Risk tier (a_plus enforces R:R>=2.5)")
@@ -1322,6 +1538,12 @@ def main() -> int:
     p_log = sub.add_parser("log", help="Log 1 closed futures trade to 实盘流水.csv & auto-rebuild _实盘归因总览.md")
     p_log.add_argument("--symbol", required=True, help="Contract symbol (e.g. BTCUSDT)")
     p_log.add_argument("--direction", required=True, choices=["LONG", "SHORT", "long", "short"])
+    p_log.add_argument(
+        "--source",
+        choices=list(VALID_LOG_SOURCES),
+        default="未标注",
+        help="Trade source tag: 有宏观/预案支撑 | 纯裸K无观点 (default 未标注)",
+    )
     p_log.add_argument("--strategy", required=True, choices=list(VALID_STRATEGIES))
     p_log.add_argument("--tier", choices=list(VALID_LOG_TIERS), default="normal")
     p_log.add_argument("--risk-pct", type=float, required=True, help="Planned risk fraction (e.g. 0.01)")
@@ -1389,6 +1611,7 @@ def main() -> int:
             out = log_trade(
                 symbol=args.symbol,
                 direction=args.direction,
+                source=args.source,
                 strategy=args.strategy,
                 risk_pct=args.risk_pct,
                 planned_rr=args.planned_rr,

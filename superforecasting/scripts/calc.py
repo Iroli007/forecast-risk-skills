@@ -543,10 +543,13 @@ def calc_brier(
     end_date: str,
     updates_str: str,
     deadline_date: str | None = None,
+    initial_prob_override: float | None = None,
 ) -> dict[str, Any]:
     """Compute initial, final, and exact day-weighted Brier scores."""
     if outcome not in (0, 1):
         raise ValueError("outcome must be 0 or 1")
+    if initial_prob_override is not None:
+        _validate_prob(initial_prob_override, "initial_prob_override")
     d_start = _parse_date(start_date)
     d_end = _parse_date(end_date)
     if d_end < d_start:
@@ -593,7 +596,7 @@ def calc_brier(
     late_update_warning = False
     warnings: list[str] = []
 
-    initial_p = sorted_pts[0][1]
+    initial_p = initial_prob_override if initial_prob_override is not None else sorted_pts[0][1]
     if initial_p < 0.05 or initial_p > 0.95:
         warnings.append(
             f"initial prob ({initial_p:.2%}) is outside opening [5%, 95%] band; check if this was a trivial gimme question"
@@ -601,15 +604,16 @@ def calc_brier(
 
     segments: list[dict[str, Any]] = []
     if total_days == 0:
-        brier_val = (initial_p - outcome) ** 2
+        day0_eff_p = sorted_pts[-1][1]
+        brier_val = (day0_eff_p - outcome) ** 2
         tw_brier = brier_val
-        final_p = sorted_pts[-1][1]
+        final_p = day0_eff_p
         segments.append(
             {
                 "from": d_start.isoformat(),
                 "to": d_end.isoformat(),
                 "days": 0,
-                "prob": _round(initial_p, 4),
+                "prob": _round(day0_eff_p, 4),
                 "segment_brier": _round(brier_val, 4),
             }
         )
@@ -681,14 +685,9 @@ def _extract_updates_from_note(fm: dict[str, Any], end_date: dt.date) -> tuple[s
             if u_date < d_start or u_date > end_date:
                 notes_warn.append(f"update date {u_date} outside [{d_start}, {end_date}], skipped")
                 continue
-            if u_date == d_start:
-                if not math.isclose(u_prob, init_p, abs_tol=1e-4):
-                    notes_warn.append(
-                        f"start-date update prob {u_prob} differs from locked 初始概率 {init_p}; using 初始概率"
-                    )
-                pts[d_start] = init_p
-            else:
-                pts[u_date] = u_prob
+            # Preserve same-day updates in chronological order for time-weighted Brier
+            # (initial_brier stays strictly locked to fm["初始概率"] via initial_prob_override)
+            pts[u_date] = u_prob
 
     updates_str = ",".join(f"{d.isoformat()}:{p:.4f}" for d, p in sorted(pts.items()))
     return updates_str, notes_warn
@@ -715,6 +714,7 @@ def calc_brier_from_note(note_path: str, outcome: int, end_date: str | None = No
         end_date=actual_end_str,
         updates_str=updates_str,
         deadline_date=deadline_str,
+        initial_prob_override=float(fm["初始概率"]),
     )
     res["note"] = p.name
     res["warnings"].extend(extract_warnings)
@@ -1053,6 +1053,7 @@ def _lint_note(rec: dict[str, Any], today: dt.date) -> tuple[list[str], list[str
                         end_date=actual_end_for_brier.isoformat(),
                         updates_str=updates_str,
                         deadline_date=d_deadline.isoformat(),
+                        initial_prob_override=init_p_val,
                     )
                     exp_init = b_res["scores"]["initial_brier"]
                     exp_tw = b_res["scores"]["time_weighted_brier"]
@@ -1172,6 +1173,7 @@ def calc_calibrate(
                 end_date=actual_end_str,
                 updates_str=updates_str,
                 deadline_date=deadline_str,
+                initial_prob_override=init_p,
             )
             computed_init_brier = float(b_res["scores"]["initial_brier"])
             computed_tw_brier = float(b_res["scores"]["time_weighted_brier"])
@@ -1242,8 +1244,10 @@ def calc_calibrate(
             "distinct_clusters": len(by_cl),
             "mean_initial_brier": _round(mi, 4),
             "mean_time_weighted_brier": _round(mtw, 4),
+            "update_skill_delta": _round(mi - mtw, 4),
             "cluster_weighted_initial_brier": _round(cl_i, 4),
             "cluster_weighted_tw_brier": _round(cl_tw, 4),
+            "cluster_weighted_update_skill_delta": _round(cl_i - cl_tw, 4),
             "bss_vs_coin_flip_initial": _round(1.0 - mi / 0.25, 4),
             "bss_vs_coin_flip_tw": _round(1.0 - mtw / 0.25, 4),
         }
@@ -1460,6 +1464,7 @@ def sync_ledger(
             f"> - **独立预测 Brier（n={ov['count']}，{ov['distinct_clusters']} 簇）**："
             f"初始均值 `{ov['mean_initial_brier']:.4f}` ｜ "
             f"时权均值 `{ov['mean_time_weighted_brier']:.4f}` ｜ "
+            f"更新增益 `{ov['update_skill_delta']:+.4f}` ｜ "
             f"按簇等权 `{ov['cluster_weighted_tw_brier']:.4f}`"
         )
         anc_by_src = cal_ind["anchor_comparison_day0"]["by_source"]
@@ -1582,15 +1587,15 @@ def run_self_tests() -> None:
         '预测命题: >-\n'
         '  这是一条很长的\n'
         '  折行命题\n'
-        '实盘押注: True\n'
+        '测试布尔: True\n'
         '更新记录: ["2026-01-01 | 0.50 | 建档"]\n'
         '---\n正文\n'
     )
     assert fm_obs["预测命题"] == "这是一条很长的 折行命题"
-    assert fm_obs["实盘押注"] is True
+    assert fm_obs["测试布尔"] is True
     assert fm_obs["更新记录"] == ["2026-01-01 | 0.50 | 建档"]
 
-    # Test 4: E2E atomic update -> settle -> sync -> calibrate (by type, anchor source, folded buckets)
+    # Test 4: E2E atomic update -> settle -> sync -> calibrate (by type, anchor source, folded buckets, update skill)
     with tempfile.TemporaryDirectory() as tmp:
         n1 = Path(tmp) / "2026-01-01-事件A1.md"
         n1.write_text(
@@ -1607,7 +1612,6 @@ def run_self_tests() -> None:
             '对照锚概率: 0.50\n'
             '对照锚来源: "市场盘口"\n'
             '结算结果: "待结算"\n'
-            '实盘押注: true\n'
             '初始Brier:\n'
             '时间加权Brier:\n'
             '更新记录:\n'
@@ -1630,7 +1634,6 @@ def run_self_tests() -> None:
             '对照锚概率: 0.50\n'
             '对照锚来源: "市场盘口"\n'
             '结算结果: "待结算"\n'
-            '实盘押注: false\n'
             '初始Brier:\n'
             '时间加权Brier:\n'
             '更新记录:\n'
@@ -1653,11 +1656,31 @@ def run_self_tests() -> None:
             '对照锚概率: 0.50\n'
             '对照锚来源: "AI初判"\n'
             '结算结果: "待结算"\n'
-            '实盘押注: false\n'
             '初始Brier:\n'
             '时间加权Brier:\n'
             '更新记录:\n'
             '  - "2026-01-01 | 0.60 | 建档锁死"\n'
+            '---\n正文\n',
+            encoding="utf-8",
+        )
+        # Same-day update test: update on start date preserves locked 初始Brier while applying update to time-weighted Brier
+        n4 = Path(tmp) / "2026-01-01-当天更新D1.md"
+        n4.write_text(
+            '---\n'
+            '预测命题: "当天更新D1"\n'
+            '类型: "独立预测"\n'
+            '领域: "宏观/行业"\n'
+            '主题簇: "ClusterD"\n'
+            '建档日期: 2026-01-01\n'
+            '结算截止日: 2026-01-11\n'
+            '实际结算日:\n'
+            '初始概率: 0.50\n'
+            '预测概率: 0.50\n'
+            '结算结果: "待结算"\n'
+            '初始Brier:\n'
+            '时间加权Brier:\n'
+            '更新记录:\n'
+            '  - "2026-01-01 | 0.50 | 建档锁死"\n'
             '---\n正文\n',
             encoding="utf-8",
         )
@@ -1666,6 +1689,13 @@ def run_self_tests() -> None:
         assert math.isclose(up["new_prob"], 0.90, rel_tol=1e-6)
         assert "保留原文" in n1.read_text(encoding="utf-8")
         assert up["sync"]["lint_errors"] == []
+
+        up4 = update_note_prob(str(n4), new_prob=0.80, reason="建档当日突发实锤", update_date="2026-01-01")
+        assert up4["sync"]["lint_errors"] == []
+        s4 = settle_note(str(n4), outcome_token="1", end_date="2026-01-11")
+        assert math.isclose(s4["scores"]["initial_brier"], 0.25, abs_tol=1e-4)
+        assert math.isclose(s4["scores"]["time_weighted_brier"], 0.04, abs_tol=1e-4)
+        assert s4["sync"]["lint_errors"] == []
 
         s1 = settle_note(str(n1), outcome_token="1", end_date="2026-04-11")
         expected_n1_tw = (20 * (0.20 ** 2) + 80 * (0.10 ** 2)) / 100
@@ -1676,11 +1706,13 @@ def run_self_tests() -> None:
         settle_note(str(n3), outcome_token="0", end_date="2026-04-11")
 
         ov_text = (Path(tmp) / OVERVIEW_FILENAME).read_text(encoding="utf-8")
-        assert "独立预测 Brier（n=2，1 簇）" in ov_text
+        assert "独立预测 Brier（n=3，2 簇）" in ov_text
+        assert "更新增益" in ov_text
         assert "外部对标 Brier（n=1）" in ov_text
         assert "50% (盘口)" in ov_text
 
         cr = calc_calibrate(ledger_dir=tmp)
+        assert cr["overall"]["update_skill_delta"] > 0
         b80 = [b for b in cr["calibration_buckets_confidence"] if b["confidence_bucket"] == "80%–90%"][0]
         assert b80["count"] == 2
         assert math.isclose(b80["empirical_accuracy"], 1.0, rel_tol=1e-6)
@@ -1700,7 +1732,6 @@ def run_self_tests() -> None:
             '初始概率: 0.50\n'
             '预测概率: 0.70\n'
             '结算结果: "待结算"\n'
-            '实盘押注: false\n'
             '更新记录:\n'
             '  - "2026-01-01 | 0.50 | 建档"\n'
             '---\n正文\n',
@@ -1710,7 +1741,7 @@ def run_self_tests() -> None:
         assert any("!= latest 更新记录 prob" in e for e in sr_bad["lint_errors"])
         assert any("invalid date format in 实际结算日" in e for e in sr_bad["lint_errors"])
 
-    print(json.dumps({"self_test": "PASSED", "tests_run": 16}, ensure_ascii=False))
+    print(json.dumps({"self_test": "PASSED", "tests_run": 21}, ensure_ascii=False))
 
 
 def main() -> int:
