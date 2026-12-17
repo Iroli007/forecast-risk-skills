@@ -71,6 +71,122 @@ def _percentile(sorted_vals: list[float], q: float) -> float:
     return sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac
 
 
+def _check_journal_guardrails(
+    journal_dir: str,
+    today: dt.date,
+    tier_norm: str,
+    risk_pct: float,
+    strategy: str | None,
+    reversal: bool,
+    prev_risk_pct: float | None,
+) -> dict[str, Any]:
+    """Read 实盘流水.csv to deterministically enforce daily/weekly circuit breakers, 24h A+ lock & reversal bounds."""
+    csv_path = Path(journal_dir) / JOURNAL_CSV_NAME
+    if not csv_path.is_file():
+        return {
+            "journal_checked": False,
+            "today": today.isoformat(),
+            "today_losses": 0,
+            "today_pnl_pct": 0.0,
+            "week_pnl_pct": 0.0,
+            "had_loss_24h": False,
+            "tier_level": "TIER_0",
+            "strategy_disciplined_count": 0,
+            "resolved_prev_risk_pct": prev_risk_pct,
+            "hard_lock": None,
+            "warnings": [],
+        }
+
+    rows = _load_journal_rows(journal_dir)
+    yesterday = today - dt.timedelta(days=1)
+    cur_iso_week = today.isocalendar()[:2]
+
+    today_losses = 0
+    today_pnl_pct = 0.0
+    week_pnl_pct = 0.0
+    had_loss_24h = False
+    had_reversal_loss_today = False
+    last_loss_risk_pct: float | None = None
+    disc_counts: dict[str, int] = {}
+
+    for r in rows:
+        try:
+            rd = dt.date.fromisoformat(r["date"])
+        except Exception:
+            continue
+        pnl_pct = r["risk_pct"] * r["realized_r"]
+        is_loss = r["realized_r"] < 0
+        if r["disciplined"]:
+            disc_counts[r["strategy"]] = disc_counts.get(r["strategy"], 0) + 1
+        if rd == today:
+            today_pnl_pct += pnl_pct
+            if is_loss:
+                today_losses += 1
+                last_loss_risk_pct = r["risk_pct"]
+                if r["tier"] == "reversal":
+                    had_reversal_loss_today = True
+        if rd in (today, yesterday) and is_loss:
+            had_loss_24h = True
+            last_loss_risk_pct = r["risk_pct"]
+        if rd.isocalendar()[:2] == cur_iso_week:
+            week_pnl_pct += pnl_pct
+
+    strat_disc_n = disc_counts.get(strategy, 0) if strategy else max(disc_counts.values(), default=0)
+    tier_level = "TIER_1_ELIGIBLE" if strat_disc_n >= 30 else "TIER_0"
+
+    resolved_prev = prev_risk_pct
+    if reversal and resolved_prev is None and last_loss_risk_pct is not None:
+        resolved_prev = last_loss_risk_pct
+
+    hard_lock: str | None = None
+    g_warnings: list[str] = []
+
+    if today_losses >= 2 or today_pnl_pct <= -0.03 + 1e-9 or had_reversal_loss_today:
+        hard_lock = "LOCKED_DAILY_CIRCUIT_BREAKER"
+        g_warnings.append(
+            f"HARD LOCK: today has {today_losses} loss(es) and {today_pnl_pct:+.2%} PnL (daily limit: 2 losses or -3%); STOP TRADING TODAY"
+        )
+    elif week_pnl_pct <= -0.06 + 1e-9:
+        hard_lock = "LOCKED_WEEKLY_CIRCUIT_BREAKER"
+        g_warnings.append(
+            f"HARD LOCK: this week PnL is {week_pnl_pct:+.2%} (<= -6% weekly limit); PAUSE LIVE TRADING THIS WEEK"
+        )
+    elif tier_norm == "a_plus" and had_loss_24h:
+        hard_lock = "REJECT_A_PLUS_24H_LOSS_LOCK"
+        g_warnings.append(
+            "A+ tier BLOCKED: loss recorded within past 24h; downgrade to normal tier (1%)"
+        )
+    elif tier_level == "TIER_0" and tier_norm == "a_plus" and risk_pct > 0.03 + 1e-9:
+        hard_lock = "REJECT_TIER0_RISK_CAP_EXCEEDED"
+        g_warnings.append(
+            f"Tier-0 (<30 disciplined trades) hard-caps A+ risk_pct at 3.00% (got {risk_pct:.2%})"
+        )
+    elif tier_level == "TIER_0" and tier_norm == "normal" and risk_pct > 0.02 + 1e-9:
+        hard_lock = "REJECT_TIER0_RISK_CAP_EXCEEDED"
+        g_warnings.append(
+            f"Tier-0 (<30 disciplined trades) hard-caps normal risk_pct at 2.00% (recommended 1.00%, got {risk_pct:.2%})"
+        )
+
+    if reversal and resolved_prev is None:
+        g_warnings.append(
+            "reversal flag set but no recent stopped-out trade found in journal; pass --prev-risk-pct explicitly if needed"
+        )
+
+    return {
+        "journal_checked": True,
+        "today": today.isoformat(),
+        "today_losses": today_losses,
+        "today_pnl_pct": _round(today_pnl_pct, 4),
+        "week_pnl_pct": _round(week_pnl_pct, 4),
+        "had_loss_24h": had_loss_24h,
+        "tier_level": tier_level,
+        "strategy_disciplined_count": strat_disc_n,
+        "resolved_prev_risk_pct": resolved_prev,
+        "hard_lock": hard_lock,
+        "warnings": g_warnings,
+    }
+
+
 def calc_trade(
     entry: float,
     stop: float,
@@ -88,6 +204,9 @@ def calc_trade(
     tier: str = "normal",
     strategy: str | None = None,
     prev_risk_pct: float | None = None,
+    reversal: bool = False,
+    journal_dir: str | None = DEFAULT_JOURNAL_DIR,
+    today_str: str | None = None,
 ) -> dict[str, Any]:
     """Verify a pure futures/perp trade via objective geometry, ATR, liquidation & reversal bounds."""
     if entry <= 0 or stop <= 0 or target <= 0:
@@ -150,24 +269,43 @@ def calc_trade(
 
     warnings: list[str] = []
 
+    # Deterministic journal state-machine check (daily/weekly circuit breakers, 24h A+ lock, auto-reversal)
+    journal_state: dict[str, Any] | None = None
+    hard_lock: str | None = None
+    effective_prev_risk_pct = prev_risk_pct
+    if journal_dir is not None:
+        today_d = dt.date.fromisoformat(today_str.strip()) if today_str else dt.date.today()
+        journal_state = _check_journal_guardrails(
+            journal_dir=journal_dir,
+            today=today_d,
+            tier_norm=tier_norm,
+            risk_pct=risk_pct,
+            strategy=strategy,
+            reversal=reversal,
+            prev_risk_pct=prev_risk_pct,
+        )
+        hard_lock = journal_state["hard_lock"]
+        effective_prev_risk_pct = journal_state["resolved_prev_risk_pct"]
+        warnings.extend(journal_state["warnings"])
+
     # Reversal check (0.8x - 1.1x of stopped-out trade risk)
     reversal_check: dict[str, Any] | None = None
     reversal_bounds_pass = True
-    if prev_risk_pct is not None:
-        ratio = risk_pct / prev_risk_pct
-        lo_allowed = prev_risk_pct * 0.80
-        hi_allowed = prev_risk_pct * 1.10
+    if effective_prev_risk_pct is not None:
+        ratio = risk_pct / effective_prev_risk_pct
+        lo_allowed = effective_prev_risk_pct * 0.80
+        hi_allowed = effective_prev_risk_pct * 1.10
         reversal_bounds_pass = 0.80 - 1e-6 <= ratio <= 1.10 + 1e-6
         if ratio > 1.10 + 1e-6:
             warnings.append(
-                f"DANGER: reversal risk ({risk_pct:.2%}) is {ratio:.2f}x of previous trade ({prev_risk_pct:.2%}), exceeding 1.10x anti-martingale cap"
+                f"DANGER: reversal risk ({risk_pct:.2%}) is {ratio:.2f}x of previous trade ({effective_prev_risk_pct:.2%}), exceeding 1.10x anti-martingale cap"
             )
         elif ratio < 0.80 - 1e-6:
             warnings.append(
                 f"reversal risk ({risk_pct:.2%}) is {ratio:.2f}x of previous trade (below 0.80x band; fine if intentionally conservative)"
             )
         reversal_check = {
-            "prev_risk_pct": _round(prev_risk_pct, 4),
+            "prev_risk_pct": _round(effective_prev_risk_pct, 4),
             "reversal_ratio_vs_prev": _round(ratio, 3),
             "allowed_risk_band": [_round(lo_allowed, 4), _round(hi_allowed, 4)],
             "within_0_8x_to_1_1x": reversal_bounds_pass,
@@ -277,9 +415,11 @@ def calc_trade(
             "risk_exceeds_quarter_kelly": exceeds_quarter_kelly,
         }
 
-    reversal_overbet = prev_risk_pct is not None and (risk_pct / prev_risk_pct) > 1.10 + 1e-6
+    reversal_overbet = effective_prev_risk_pct is not None and (risk_pct / effective_prev_risk_pct) > 1.10 + 1e-6
 
-    if not liq_beyond_stop_pass:
+    if hard_lock is not None:
+        verdict = hard_lock
+    elif not liq_beyond_stop_pass:
         verdict = "REJECT_LIQUIDATION_INSIDE_STOP"
     elif reversal_overbet:
         verdict = "REJECT_REVERSAL_OVERBET_ABOVE_1_1X"
@@ -339,6 +479,17 @@ def calc_trade(
         },
         "warnings": warnings,
     }
+    if journal_state is not None:
+        result["journal_guardrails"] = {
+            "journal_checked": journal_state["journal_checked"],
+            "today": journal_state["today"],
+            "today_losses": journal_state["today_losses"],
+            "today_pnl_pct": journal_state["today_pnl_pct"],
+            "week_pnl_pct": journal_state["week_pnl_pct"],
+            "had_loss_24h": journal_state["had_loss_24h"],
+            "tier_level": journal_state["tier_level"],
+            "strategy_disciplined_count": journal_state["strategy_disciplined_count"],
+        }
     if atr_check is not None:
         result["atr_check"] = atr_check
     if liq_check is not None:
@@ -350,7 +501,8 @@ def calc_trade(
     if kelly_ref is not None:
         result["kelly_reference"] = kelly_ref
 
-    if capital is not None:
+    # Hard circuit-breaker lock: refuse to output position sizing!
+    if capital is not None and not verdict.startswith("LOCKED_"):
         if capital <= 0:
             raise ValueError("capital must be positive")
         max_loss = capital * risk_pct
@@ -923,9 +1075,10 @@ def log_trade(
 
 def run_self_tests() -> None:
     """Deterministic unit tests for pure futures geometry, reversal bounds, ATR/liq & Monte Carlo."""
-    # Test 1: Pure geometry SHORT without --prob
+    # Test 1: Pure geometry SHORT without --prob (isolated from live journal)
     r1 = calc_trade(
-        entry=81, stop=84, target=60, capital=10000, risk_pct=0.01, fee_bps=0, atr=3.0, liq=90, strategy="趋势波段"
+        entry=81, stop=84, target=60, capital=10000, risk_pct=0.01, fee_bps=0, atr=3.0, liq=90, strategy="趋势波段",
+        journal_dir=None,
     )
     assert r1["direction"] == "SHORT"
     assert r1["gates"]["verdict"] == "PASS"
@@ -934,26 +1087,26 @@ def run_self_tests() -> None:
     assert math.isclose(r1["exit_plan"]["partial_50pct_tp_at_1_5r"], 76.5, rel_tol=1e-6)
 
     # Test 2: Reversal bounds (0.8x-1.1x passes; >1.1x revenge martingale rejected)
-    r_rev_ok = calc_trade(entry=100, stop=95, target=115, risk_pct=0.011, prev_risk_pct=0.01, fee_bps=0)
+    r_rev_ok = calc_trade(entry=100, stop=95, target=115, risk_pct=0.011, prev_risk_pct=0.01, fee_bps=0, journal_dir=None)
     assert r_rev_ok["gates"]["verdict"] == "PASS"
     assert r_rev_ok["reversal_check"]["within_0_8x_to_1_1x"] is True
-    r_rev_bad = calc_trade(entry=100, stop=95, target=115, risk_pct=0.015, prev_risk_pct=0.01, fee_bps=0)
+    r_rev_bad = calc_trade(entry=100, stop=95, target=115, risk_pct=0.015, prev_risk_pct=0.01, fee_bps=0, journal_dir=None)
     assert r_rev_bad["gates"]["verdict"] == "REJECT_REVERSAL_OVERBET_ABOVE_1_1X"
 
     # Test 3: Liquidation inside stop & low R:R / A+ floor
-    r_liq = calc_trade(entry=100, stop=95, target=115, liq=96, fee_bps=0)
+    r_liq = calc_trade(entry=100, stop=95, target=115, liq=96, fee_bps=0, journal_dir=None)
     assert r_liq["gates"]["verdict"] == "REJECT_LIQUIDATION_INSIDE_STOP"
-    r_low = calc_trade(entry=100, stop=95, target=108, fee_bps=0)
+    r_low = calc_trade(entry=100, stop=95, target=108, fee_bps=0, journal_dir=None)
     assert r_low["gates"]["verdict"] == "REJECT_LOW_RR"
-    r_aplus = calc_trade(entry=100, stop=95, target=111, tier="a_plus", risk_pct=0.02, fee_bps=0)
+    r_aplus = calc_trade(entry=100, stop=95, target=111, tier="a_plus", risk_pct=0.02, fee_bps=0, journal_dir=None)
     assert r_aplus["gates"]["verdict"] == "REJECT_LOW_RR"
 
     # Test 4: Optional empirical prob Kelly warnings + ATR noise warning
-    r_kf = calc_trade(entry=100, stop=95, target=115, prob=0.40, capital=10000, risk_pct=0.22, fee_bps=0)
+    r_kf = calc_trade(entry=100, stop=95, target=115, prob=0.40, capital=10000, risk_pct=0.22, fee_bps=0, journal_dir=None)
     assert any("FULL Kelly" in w for w in r_kf["warnings"])
-    r_kq = calc_trade(entry=100, stop=95, target=115, prob=0.40, capital=10000, risk_pct=0.08, fee_bps=0)
+    r_kq = calc_trade(entry=100, stop=95, target=115, prob=0.40, capital=10000, risk_pct=0.08, fee_bps=0, journal_dir=None)
     assert any("quarter-Kelly" in w for w in r_kq["warnings"])
-    r_noise = calc_trade(entry=100, stop=99, target=104, atr=2.0, fee_bps=0)
+    r_noise = calc_trade(entry=100, stop=99, target=104, atr=2.0, fee_bps=0, journal_dir=None)
     assert r_noise["atr_check"]["anti_noise_pass"] is False
 
     # Test 5: Monte Carlo stress test
@@ -1016,7 +1169,31 @@ def run_self_tests() -> None:
         assert au["overall"]["win_rate_ci_95"] is not None
         assert (Path(tmp) / AUDIT_MD_NAME).is_file()
 
-    print(json.dumps({"self_test": "PASSED", "tests_run": 15}, ensure_ascii=False))
+        # Test 7: Deterministic CSV state-machine guardrails inside calc_trade
+        # On 2026-12-18 there are already 2 losses -> HARD LOCKED & sizing suppressed!
+        r_lock = calc_trade(
+            entry=100, stop=95, target=115, capital=10000, risk_pct=0.01, fee_bps=0,
+            journal_dir=tmp, today_str="2026-12-18",
+        )
+        assert r_lock["gates"]["verdict"] == "LOCKED_DAILY_CIRCUIT_BREAKER"
+        assert "sizing" not in r_lock
+
+        # On 2026-12-19 (within 24h of 2026-12-18 loss) -> A+ blocked!
+        r_a24 = calc_trade(
+            entry=100, stop=95, target=120, capital=10000, risk_pct=0.02, tier="a_plus", fee_bps=0,
+            journal_dir=tmp, today_str="2026-12-19",
+        )
+        assert r_a24["gates"]["verdict"] == "REJECT_A_PLUS_24H_LOSS_LOCK"
+
+        # Auto-reversal reads previous stopped-out risk (0.02 on 12-18) when --reversal is set on 12-19
+        r_arev = calc_trade(
+            entry=100, stop=95, target=115, capital=10000, risk_pct=0.02, reversal=True, fee_bps=0,
+            journal_dir=tmp, today_str="2026-12-19",
+        )
+        assert r_arev["gates"]["verdict"] == "PASS"
+        assert math.isclose(r_arev["reversal_check"]["prev_risk_pct"], 0.02, rel_tol=1e-6)
+
+    print(json.dumps({"self_test": "PASSED", "tests_run": 19}, ensure_ascii=False))
 
 
 def main() -> int:
@@ -1056,6 +1233,22 @@ def main() -> int:
         default=None,
         help="Previous stopped-out trade risk_pct (enforces 0.8x-1.1x reversal band)",
     )
+    p_trade.add_argument(
+        "--reversal",
+        action="store_true",
+        help="Reversal trade after stop-out: auto-reads last loss risk_pct from 实盘流水.csv to enforce 0.8x-1.1x",
+    )
+    p_trade.add_argument(
+        "--journal-dir",
+        default=DEFAULT_JOURNAL_DIR,
+        help="Futures journal dir for automatic daily/weekly circuit-breaker & 24h A+ lock check",
+    )
+    p_trade.add_argument(
+        "--no-journal-check",
+        action="store_true",
+        help="Skip reading 实盘流水.csv guardrails (dry-run / isolated calculation only)",
+    )
+    p_trade.add_argument("--today", default=None, help="Override date YYYY-MM-DD for guardrail check")
     p_trade.add_argument(
         "--cluster-open-risk-pct",
         type=float,
@@ -1125,6 +1318,9 @@ def main() -> int:
                 tier=args.tier,
                 strategy=args.strategy,
                 prev_risk_pct=args.prev_risk_pct,
+                reversal=args.reversal,
+                journal_dir=None if args.no_journal_check else args.journal_dir,
+                today_str=args.today,
             )
         elif args.cmd == "sim":
             out = calc_sim(
