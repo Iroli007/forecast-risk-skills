@@ -11,7 +11,7 @@
 ### 1. [`superforecasting`](./superforecasting/) — 纯认知概率判断与校准系统
 只管**「判断」**（评估事件发生概率、贝叶斯赔率更新与长期校准），不与下单耦合：
 - **贝叶斯赔率形式（Odds Form）**：用 `1.0x–1.2x` / `1.5x–2x` / `3x–5x+` 似然比取代拍脑袋线性加减；先合并因果绑死的同类项防重复计分，再连乘 2–3 个独立维度变量；
-- **Obsidian 单源零双写账本**：精简 16 字段纯结构化 YAML + 通用笔记模板 [`_模板-超预测标准.md`](./superforecasting/templates/_模板-超预测标准.md)；
+- **Obsidian 单源零双写账本**：精简 15 字段纯结构化 YAML + 通用笔记模板 [`_模板-超预测标准.md`](./superforecasting/templates/_模板-超预测标准.md)；
 - **确定性引擎 [`calc.py`](./superforecasting/scripts/calc.py)**：
   - `bayes`：贝叶斯赔率连乘与公平赔率比计算；
   - `update` / `settle`：原子更新当前概率与更新记录、自动计算并回填双轨 Brier（初始 + 时间加权），并重建 `_账本总览.md`；

@@ -31,7 +31,7 @@ DEFAULT_LEDGER_DIR = os.environ.get(
 )
 OVERVIEW_FILENAME = "_账本总览.md"
 
-VALID_TYPES = ("独立预测", "外部对标", "放弃下注")
+VALID_TYPES = ("独立预测", "外部对标")
 VALID_DOMAINS = ("交易/市场", "宏观/行业", "人物/关系", "商业/产品", "个人决策")
 VALID_OUTCOMES = ("待结算", "已发生 (1)", "未发生 (0)", "作废/无法核验")
 VALID_ANCHOR_SOURCES = ("市场盘口", "AI初判", "外部观点")
@@ -53,7 +53,6 @@ REQUIRED_KEYS = (
     "初始概率",
     "预测概率",
     "结算结果",
-    "实盘押注",
 )
 
 UPDATE_LINE_RE = re.compile(
@@ -934,8 +933,6 @@ def _lint_note(rec: dict[str, Any], today: dt.date) -> tuple[list[str], list[str
         errors.append(f"{fname}: invalid 领域 '{fm.get('领域')}' (expected one of {VALID_DOMAINS})")
     if fm.get("结算结果") is not None and fm.get("结算结果") not in VALID_OUTCOMES:
         errors.append(f"{fname}: invalid 结算结果 '{fm.get('结算结果')}' (expected one of {VALID_OUTCOMES})")
-    if fm.get("实盘押注") is not None and not isinstance(fm.get("实盘押注"), bool):
-        errors.append(f"{fname}: 实盘押注 must be YAML boolean true/false (got {fm.get('实盘押注')!r})")
 
     d_start: dt.date | None = None
     d_deadline: dt.date | None = None
@@ -1137,27 +1134,18 @@ def _agg_anchor_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
 def calc_calibrate(
     ledger_dir: str = DEFAULT_LEDGER_DIR,
     filter_type: str | None = None,
-    real_only: bool = False,
-    paper_only: bool = False,
 ) -> dict[str, Any]:
     records, parse_errors = _load_ledger_notes(ledger_dir)
 
     all_clusters: dict[str, int] = {}
-    pending_real_clusters: dict[str, int] = {}
     filtered: list[dict[str, Any]] = []
     for rec in records:
         fm = rec["fm"]
         if filter_type and fm.get("类型") != filter_type:
             continue
-        if real_only and fm.get("实盘押注") is not True:
-            continue
-        if paper_only and fm.get("实盘押注") is not False:
-            continue
         filtered.append(rec)
         cl = str(fm.get("主题簇") or "未分组")
         all_clusters[cl] = all_clusters.get(cl, 0) + 1
-        if fm.get("结算结果") == "待结算" and fm.get("实盘押注") is True:
-            pending_real_clusters[cl] = pending_real_clusters.get(cl, 0) + 1
 
     total = len(filtered)
     pending = sum(1 for r in filtered if r["fm"].get("结算结果") == "待结算")
@@ -1216,7 +1204,6 @@ def calc_calibrate(
                 "type": str(fm.get("类型") or "未分类"),
                 "domain": str(fm.get("领域") or "未分类"),
                 "cluster": str(fm.get("主题簇") or "未分组"),
-                "real_bet": bool(fm.get("实盘押注")),
                 "outcome": y,
                 "initial_prob": init_p,
                 "final_prob": cur_p,
@@ -1235,11 +1222,6 @@ def calc_calibrate(
                 warnings.append(
                     f"cluster concentration: '{cl}' accounts for {cnt}/{total} ({cnt/total:.0%}) of notes"
                 )
-    for cl, cnt in sorted(pending_real_clusters.items()):
-        if cnt >= 2:
-            warnings.append(
-                f"real-bet cluster stacking: '{cl}' has {cnt} active real bets — cap aggregate cluster risk"
-            )
     if settled_count < 20:
         warnings.append(
             f"only {settled_count} settled predictions (<20); calibration metrics are preliminary"
@@ -1285,10 +1267,6 @@ def calc_calibrate(
         "by_source": {src: _agg_anchor_rows(grp) for src, grp in sorted(by_src.items())},
     }
 
-    by_real_bet = {
-        "real": _agg_group([r for r in settled_rows if r["real_bet"]]),
-        "paper": _agg_group([r for r in settled_rows if not r["real_bet"]]),
-    }
     by_type = {t: _agg_group([r for r in settled_rows if r["type"] == t]) for t in VALID_TYPES}
     by_cluster_agg = {cl: _agg_group(grp) for cl, grp in sorted(by_cluster.items())}
 
@@ -1368,11 +1346,9 @@ def calc_calibrate(
             "voided": voided,
             "distinct_clusters_all": len(all_clusters),
             "cluster_distribution_all": dict(sorted(all_clusters.items())),
-            "pending_real_bet_clusters": dict(sorted(pending_real_clusters.items())),
         },
         "overall": overall,
         "anchor_comparison_day0": anchor_summary,
-        "by_real_bet": by_real_bet,
         "by_type": by_type,
         "by_cluster": by_cluster_agg,
         "calibration_buckets_confidence": conf_buckets,
@@ -1413,7 +1389,6 @@ def sync_ledger(
     overdue: list[dict[str, str]] = []
     due_soon: list[dict[str, str]] = []
     clusters: dict[str, int] = {}
-    pending_real_clusters: dict[str, int] = {}
 
     for rec in records:
         errs, warns = _lint_note(rec, today)
@@ -1423,8 +1398,6 @@ def sync_ledger(
         fm = rec["fm"]
         cl = str(fm.get("主题簇") or "未分组")
         clusters[cl] = clusters.get(cl, 0) + 1
-        if fm.get("结算结果") == "待结算" and fm.get("实盘押注") is True:
-            pending_real_clusters[cl] = pending_real_clusters.get(cl, 0) + 1
 
         if fm.get("结算结果") == "待结算" and fm.get("结算截止日"):
             try:
@@ -1449,20 +1422,13 @@ def sync_ledger(
                 lint_warnings.append(
                     f"cluster concentration: '{cl}' has {cnt}/{total} ({cnt/total:.0%}) of notes"
                 )
-    for cl, cnt in sorted(pending_real_clusters.items()):
-        if cnt >= 2:
-            lint_warnings.append(
-                f"real-bet cluster stacking: '{cl}' has {cnt} active real bets — cap aggregate cluster risk"
-            )
 
     pending_cnt = sum(1 for r in records if r["fm"].get("结算结果") == "待结算")
     settled_cnt = sum(1 for r in records if _outcome_to_int(r["fm"].get("结算结果")) is not None)
     voided_cnt = sum(1 for r in records if r["fm"].get("结算结果") == "作废/无法核验")
-    real_cnt = sum(1 for r in records if r["fm"].get("实盘押注") is True)
 
     cal_ind = calc_calibrate(ledger_dir=ledger_dir, filter_type="独立预测")
     cal_ext = calc_calibrate(ledger_dir=ledger_dir, filter_type="外部对标")
-    cal_pass = calc_calibrate(ledger_dir=ledger_dir, filter_type="放弃下注")
 
     def _sort_key(rec: dict[str, Any]) -> tuple[int, int, str]:
         fm = rec["fm"]
@@ -1482,7 +1448,7 @@ def sync_ledger(
         "",
         f"> [!note] 自动生成总览（最后同步：`{today.isoformat()}`）",
         "> 本文件由 `calc.py sync` 根据各笔记 YAML 自动重建，**请勿手动修改表格**；单篇笔记 YAML 为唯一数据源。",
-        f"> - **总条目**：{total} ｜ **待结算**：{pending_cnt} ｜ **已结算**：{settled_cnt} ｜ **作废**：{voided_cnt} ｜ **实盘押注**：{real_cnt}",
+        f"> - **总条目**：{total} ｜ **待结算**：{pending_cnt} ｜ **已结算**：{settled_cnt} ｜ **作废**：{voided_cnt}",
         f"> - **独立主题簇**：{len(clusters)} 个（"
         + "、".join(f"`{k}` ×{v}" for k, v in sorted(clusters.items(), key=lambda x: (-x[1], x[0])))
         + "）",
@@ -1512,11 +1478,6 @@ def sync_ledger(
         md_lines.append(
             f"> - **外部对标 Brier（n={ov_e['count']}）**：初始 `{ov_e['mean_initial_brier']:.4f}` ｜ 时权 `{ov_e['mean_time_weighted_brier']:.4f}`"
         )
-    if cal_pass["counts"]["settled"] > 0:
-        ov_p = cal_pass["overall"]
-        md_lines.append(
-            f"> - **放弃下注风控校验（n={ov_p['count']}）**：初始 `{ov_p['mean_initial_brier']:.4f}` ｜ 时权 `{ov_p['mean_time_weighted_brier']:.4f}`"
-        )
 
     if overdue or due_soon:
         md_lines.extend(["", "> [!warning] 到期与结算提醒"])
@@ -1528,8 +1489,8 @@ def sync_ledger(
     md_lines.extend(
         [
             "",
-            "| 建档日 | 截止日 | 类型 | 领域 | 主题簇 | 预测命题 | 初始 | 最新 | 对照锚 | 实盘 | 状态 | 初始 Brier | 时权 Brier |",
-            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+            "| 建档日 | 截止日 | 类型 | 领域 | 主题簇 | 预测命题 | 初始 | 最新 | 对照锚 | 状态 | 初始 Brier | 时权 Brier |",
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
         ]
     )
 
@@ -1537,7 +1498,7 @@ def sync_ledger(
         fm = rec["fm"]
         stem = rec["stem"]
         title = str(fm.get("预测命题") or stem)
-        display_title = re.sub(r"^【(?:外部对标|放弃下注)】\s*", "", title)
+        display_title = re.sub(r"^【外部对标】\s*", "", title)
         link = f"[[{_escape_md_cell(stem)}\\|{_escape_md_cell(display_title)}]]"
         row = [
             str(fm.get("建档日期") or "-"),
@@ -1549,7 +1510,6 @@ def sync_ledger(
             _fmt_pct(fm.get("初始概率")),
             _fmt_pct(fm.get("预测概率")),
             _escape_md_cell(_fmt_anchor_cell(fm)),
-            "是" if fm.get("实盘押注") is True else "否",
             _escape_md_cell(str(fm.get("结算结果") or "-")),
             _fmt_num(fm.get("初始Brier")),
             _fmt_num(fm.get("时间加权Brier")),
@@ -1574,7 +1534,6 @@ def sync_ledger(
             "pending": pending_cnt,
             "settled": settled_cnt,
             "voided": voided_cnt,
-            "real_bet": real_cnt,
             "distinct_clusters": len(clusters),
         },
         "overdue": overdue,
@@ -1802,8 +1761,6 @@ def main() -> int:
     p_cal = sub.add_parser("calibrate", help="Compute type/cluster-weighted Brier, Day-0 Anchor BSS & confidence buckets")
     p_cal.add_argument("--dir", default=DEFAULT_LEDGER_DIR, help="Path to local Obsidian ledger folder")
     p_cal.add_argument("--type", dest="filter_type", choices=list(VALID_TYPES), default=None, help="Filter by 类型")
-    p_cal.add_argument("--real-only", action="store_true", help="Include only 实盘押注=true notes")
-    p_cal.add_argument("--paper-only", action="store_true", help="Include only 实盘押注=false notes")
 
     sub.add_parser("test", help="Run built-in deterministic self-tests")
 
@@ -1854,13 +1811,9 @@ def main() -> int:
                 check_only=args.check_only,
             )
         elif args.cmd == "calibrate":
-            if args.real_only and args.paper_only:
-                raise ValueError("--real-only and --paper-only cannot both be set")
             out = calc_calibrate(
                 ledger_dir=args.dir,
                 filter_type=args.filter_type,
-                real_only=args.real_only,
-                paper_only=args.paper_only,
             )
         else:
             parser.print_help()
