@@ -205,6 +205,8 @@ def calc_trade(
     strategy: str | None = None,
     prev_risk_pct: float | None = None,
     reversal: bool = False,
+    tp1: float | None = None,
+    partial_pct: float = 0.50,
     journal_dir: str | None = DEFAULT_JOURNAL_DIR,
     today_str: str | None = None,
 ) -> dict[str, Any]:
@@ -225,6 +227,10 @@ def calc_trade(
         raise ValueError("atr must be positive")
     if liq is not None and liq <= 0:
         raise ValueError("liq (liquidation price) must be positive")
+    if tp1 is not None and tp1 <= 0:
+        raise ValueError("tp1 (first structure target) must be positive")
+    if not (0.0 < partial_pct <= 1.0):
+        raise ValueError("partial_pct must be in (0, 1.0] (e.g. 0.5 for 50%)")
     if prev_risk_pct is not None and not (0.0 < prev_risk_pct <= 0.25):
         raise ValueError("prev_risk_pct must be in (0, 0.25]")
     tier_norm = tier.strip().lower()
@@ -375,10 +381,40 @@ def calc_trade(
             f"effective R:R ({effective_rr:.2f}:1) is below {required_rr:.1f}:1 floor; wait for better entry or pass (never tighten stop arbitrarily)"
         )
 
-    # Mechanical partial TP & breakeven trail levels
-    tp_1_5r = entry + sgn * (1.5 * effective_stop + total_cost_dist)
-    tp_2_0r = entry + sgn * (2.0 * effective_stop + total_cost_dist)
+    # Partial TP & breakeven trail levels (supports user-defined structure --tp1 & --partial-pct)
+    ref_1_5r = entry + sgn * (1.5 * effective_stop + total_cost_dist)
+    ref_2_0r = entry + sgn * (2.0 * effective_stop + total_cost_dist)
     be_trail_stop = entry + sgn * total_cost_dist
+
+    exit_plan: dict[str, Any] = {
+        "partial_close_pct": _round(partial_pct, 4),
+        "breakeven_trail_stop_after_partial": _round(be_trail_stop, 4),
+    }
+    if tp1 is not None:
+        if (direction == "LONG" and tp1 <= entry) or (direction == "SHORT" and tp1 >= entry):
+            raise ValueError(f"tp1 ({tp1}) must lie on the profit side of entry ({entry}) for {direction}")
+        tp1_dist = abs(tp1 - entry)
+        tp1_net_dist = tp1_dist - total_cost_dist
+        tp1_net_r = tp1_net_dist / effective_stop
+        locked_r = tp1_net_r * partial_pct
+        if tp1_net_dist <= 0:
+            warnings.append("tp1 distance does not even cover round-trip fees/funding")
+        if tp1_dist > target_dist:
+            warnings.append(f"tp1 ({tp1}) is further than final target ({target}); verify price order")
+        exit_plan.update(
+            {
+                "structure_tp1_price": _round(tp1, 4),
+                "tp1_net_r": _round(tp1_net_r, 3),
+                "locked_r_at_tp1": _round(locked_r, 3),
+            }
+        )
+    else:
+        exit_plan.update(
+            {
+                "reference_tp_at_1_5r": _round(ref_1_5r, 4),
+                "reference_tp_at_2_0r": _round(ref_2_0r, 4),
+            }
+        )
 
     # Optional empirical / superforecasting prob check
     emp_stats: dict[str, Any] | None = None
@@ -451,6 +487,8 @@ def calc_trade(
             "atr": atr,
             "liq": liq,
             "prev_risk_pct": prev_risk_pct,
+            "tp1": tp1,
+            "partial_pct": partial_pct,
             "cluster_open_risk_pct": cluster_open_risk_pct,
             "required_min_rr": required_rr,
         },
@@ -465,11 +503,7 @@ def calc_trade(
             "raw_breakeven_win_rate": _round(raw_breakeven, 4),
             "effective_breakeven_win_rate": _round(eff_breakeven, 4),
         },
-        "exit_plan": {
-            "partial_50pct_tp_at_1_5r": _round(tp_1_5r, 4),
-            "partial_50pct_tp_at_2_0r": _round(tp_2_0r, 4),
-            "breakeven_trail_stop_after_partial": _round(be_trail_stop, 4),
-        },
+        "exit_plan": exit_plan,
         "reverse_breakeven_check": reverse_prompt,
         "gates": {
             "gate_rr_pass": gate_rr_pass,
@@ -516,7 +550,8 @@ def calc_trade(
             "position_units": _round(units, 6),
             "position_notional": _round(notional, 2),
             "implied_notional_leverage": _round(implied_lev, 3),
-            "two_tranche_half_units": _round(units * 0.5, 6),
+            "partial_close_units": _round(units * partial_pct, 6),
+            "runner_units": _round(units * (1.0 - partial_pct), 6),
             "total_cluster_risk_pct": _round(total_cluster_risk_pct, 4),
         }
         if kelly_ref is not None:
@@ -1075,16 +1110,19 @@ def log_trade(
 
 def run_self_tests() -> None:
     """Deterministic unit tests for pure futures geometry, reversal bounds, ATR/liq & Monte Carlo."""
-    # Test 1: Pure geometry SHORT without --prob (isolated from live journal)
+    # Test 1: Pure geometry SHORT without --prob + custom structure --tp1 & --partial-pct
     r1 = calc_trade(
         entry=81, stop=84, target=60, capital=10000, risk_pct=0.01, fee_bps=0, atr=3.0, liq=90, strategy="趋势波段",
-        journal_dir=None,
+        tp1=75, partial_pct=0.40, journal_dir=None,
     )
     assert r1["direction"] == "SHORT"
     assert r1["gates"]["verdict"] == "PASS"
     assert r1["liquidation_check"]["liq_beyond_stop_pass"] is True
     assert r1["atr_check"]["anti_noise_pass"] is True
-    assert math.isclose(r1["exit_plan"]["partial_50pct_tp_at_1_5r"], 76.5, rel_tol=1e-6)
+    assert math.isclose(r1["exit_plan"]["structure_tp1_price"], 75.0, rel_tol=1e-6)
+    assert math.isclose(r1["exit_plan"]["tp1_net_r"], 2.0, rel_tol=1e-6)
+    assert math.isclose(r1["exit_plan"]["locked_r_at_tp1"], 0.8, rel_tol=1e-6)
+    assert math.isclose(r1["sizing"]["partial_close_units"], r1["sizing"]["position_units"] * 0.40, abs_tol=1e-5)
 
     # Test 2: Reversal bounds (0.8x-1.1x passes; >1.1x revenge martingale rejected)
     r_rev_ok = calc_trade(entry=100, stop=95, target=115, risk_pct=0.011, prev_risk_pct=0.01, fee_bps=0, journal_dir=None)
@@ -1239,6 +1277,18 @@ def main() -> int:
         help="Reversal trade after stop-out: auto-reads last loss risk_pct from 实盘流水.csv to enforce 0.8x-1.1x",
     )
     p_trade.add_argument(
+        "--tp1",
+        type=float,
+        default=None,
+        help="User-defined structure first target price (replaces mechanical 1.5R/2.0R)",
+    )
+    p_trade.add_argument(
+        "--partial-pct",
+        type=float,
+        default=0.50,
+        help="Fraction of position closed at tp1 (default 0.50 = 50%%; configurable)",
+    )
+    p_trade.add_argument(
         "--journal-dir",
         default=DEFAULT_JOURNAL_DIR,
         help="Futures journal dir for automatic daily/weekly circuit-breaker & 24h A+ lock check",
@@ -1319,6 +1369,8 @@ def main() -> int:
                 strategy=args.strategy,
                 prev_risk_pct=args.prev_risk_pct,
                 reversal=args.reversal,
+                tp1=args.tp1,
+                partial_pct=args.partial_pct,
                 journal_dir=None if args.no_journal_check else args.journal_dir,
                 today_str=args.today,
             )
