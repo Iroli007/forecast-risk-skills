@@ -486,7 +486,7 @@ def calc_trade(
             f"{rr_label} ({effective_rr:.2f}:1) is below {required_rr:.1f}:1 floor; wait for better entry or pass (never tighten stop arbitrarily)"
         )
 
-    # Optional empirical / superforecasting prob check
+    # Optional empirical path win-rate check (ONLY from 30+ logged same-strategy trades; NEVER terminal event prob)
     emp_stats: dict[str, Any] | None = None
     kelly_ref: dict[str, Any] | None = None
     prob_ev_fail = False
@@ -1467,7 +1467,7 @@ def main() -> int:
         "--prob",
         type=float,
         default=None,
-        help="Optional empirical/superforecasting probability in [0,1]",
+        help="Optional empirical path win rate in [0,1] (ONLY from 30+ logged same-strategy trades via audit; NEVER pass superforecasting terminal event prob)",
     )
     p_trade.add_argument("--capital", type=float, default=None, help="Futures combat-pool capital")
     p_trade.add_argument("--risk-pct", type=float, default=0.01, help="Max loss per trade (default 0.01 = 1%%)")
