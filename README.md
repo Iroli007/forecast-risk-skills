@@ -1,6 +1,8 @@
 # 预测和风控 Skill 合集 (`forecast-risk-skills`)
 
-一套面向个人交易者与独立思考者的 **AI Agent Skills**（兼容 Antigravity / Claude Code / Codex / Cursor 等 `SKILL.md` 规范），核心设计原则是**「判断归判断、下单归下单、确定性脚本管算账、零外部依赖（Python 3 标准库）」**。
+> **架构总览与冻结宣言**：先读 [**`ARCHITECTURE.md`（v1.0 冻结版总图 + v2.0 灵感暂存区）**](./ARCHITECTURE.md)
+
+一套面向个人交易者与独立思考者的 **AI Agent Skills**（兼容 Antigravity / Claude Code / Codex / Cursor 等 `SKILL.md` 规范），核心设计原则是**「判断归判断、应对归预案、下单靠物理与数学控险、零外部依赖（Python 3 标准库）」**。
 
 ---
 
