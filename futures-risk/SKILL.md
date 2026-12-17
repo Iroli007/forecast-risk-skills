@@ -22,8 +22,8 @@ description: >-
    - 1 分钟止损微复盘（假破 / 真破位合法反手 `0.8x–1.1x` / 情绪上头熔断）；
    - 每笔平仓后 1 行记入本地 Obsidian 实盘账本（`04-期货实盘与归因账本/实盘流水.csv`）并自动刷新 `_实盘归因总览.md`：
      `python3 ~/.agents/skills/futures-risk/scripts/risk.py log ...` ｜ `risk.py audit`
-3. **调作战池 / 赚大钱提现 / 阶梯升档 / 蒙特卡洛压测（低频，月/季看一次）** → 读取 [references/01-gto-capital.md](./references/01-gto-capital.md)
-   - `提现 + 收入 + 场外资产 + 场内分仓位 = GTO`
+3. **调作战池 / 赚大钱提现 / 四阶段升档 / 蒙特卡洛压测（低频，月/季看一次）** → 读取 [references/01-gto-capital.md](./references/01-gto-capital.md)
+   - 四阶段生命周期 GTO 提现与总回撤物理锁（`0A` 翻倍抽半利 → `0B` 超 `25%` 压回 `20%` → `1` 超 `20%` 压回 `15%` → `2` 超 `15%` 压回 `10%` + 池 2 吃息套利）+ 低倍大趋势主轴 + 现实主线现金流并行；
    - 压测脚本：`python3 ~/.agents/skills/futures-risk/scripts/risk.py sim ...`
 
 ## 通用底线（所有场景常驻）
