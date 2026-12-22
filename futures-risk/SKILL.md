@@ -23,7 +23,7 @@ description: >-
    - 每笔平仓后 1 行记入本地 Obsidian 实盘账本（`04-期货实盘与归因账本/实盘流水.csv`）并自动刷新 `_实盘归因总览.md`：
      `python3 ~/.agents/skills/futures-risk/scripts/risk.py log ...` ｜ `risk.py audit`
 3. **调作战池 / 赚大钱提现 / 四阶段升档 / 蒙特卡洛压测（低频，月/季看一次）** → 读取 [references/01-gto-capital.md](./references/01-gto-capital.md)
-   - 四阶段生命周期 GTO 提现与总回撤物理锁（`0A` 翻倍抽半利 → `0B` 超 `25%` 压回 `20%` → `1` 超 `20%` 压回 `15%` → `2` 超 `15%` 压回 `10%` + 池 2 吃息套利）+ 低倍大趋势主轴 + 现实主线现金流并行；
+   - 四阶段生命周期 GTO 提现与总回撤物理锁（`0A` 翻倍抽半利 → `0B/1/2` 主升浪不削峰、池 1 波段峰值回撤 `≥16%` 衰竭提回 `20%/15%/10%` + `45%/35%/25%` 疯牛防爆锁 + 池 2 国债/黄金压舱）+ 低倍大趋势主轴 + 现实主线现金流并行；
    - 压测脚本：`python3 ~/.agents/skills/futures-risk/scripts/risk.py sim ...`
 
 ## 通用底线（所有场景常驻）

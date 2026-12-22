@@ -1,10 +1,17 @@
 #!/usr/bin/env python3
 """Minimal zero-dependency market sentinel & daily digest for Linux/macOS VPS.
 
+Data source policy:
+  - Binance U-margined Perpetual Futures (`fapi.binance.com/fapi/v1/klines`) FIRST
+    (with 72h candle freshness validation to reject delisted zombie tickers);
+  - Automatic fallback to Yahoo Finance when a symbol is not on Binance Futures
+    (e.g. DXY, USDJPY) or has insufficient daily history for rolling RV14 percentiles
+    / backtests (e.g. newly listed stock perps like ANTUSDT < 90 daily candles).
+
 Subcommands:
   python3 sentinel.py spike  [--dry-run]   # Check 1011-style sudden spikes (cron every 2 min, Bark critical)
   python3 sentinel.py news   [--dry-run]   # Push new BWEnews RSS items in near real time (cron every 2 min, Bark normal)
-  python3 sentinel.py digest [--dry-run]   # Daily volatility regime summary (Bark passive + optional email)
+  python3 sentinel.py digest [--dry-run]   # Daily RV14 volatility regime summary (Bark passive + optional email)
   python3 sentinel.py test                 # Send one test Bark alert (+ optional email)
 """
 
@@ -22,6 +29,7 @@ import re
 import smtplib
 import statistics
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -32,11 +40,18 @@ from email.message import EmailMessage
 BASE_DIR = pathlib.Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 ENV_PATH = BASE_DIR / ".env"
-STATE_PATH = BASE_DIR / "state.json"
+LEGACY_STATE_PATH = BASE_DIR / "state.json"
 
-BINANCE_VISION = "https://data-api.binance.vision"
+BINANCE_FAPI = os.environ.get("BINANCE_FAPI_BASE", "https://fapi.binance.com").rstrip("/")
 YAHOO_CHART = "https://query1.finance.yahoo.com/v8/finance/chart"
-USER_AGENT = "Mozilla/5.0 (compatible; MarketSentinel/1.0)"
+USER_AGENT = "Mozilla/5.0 (compatible; MarketSentinel/1.1)"
+
+FAPI_TO_YAHOO_MAP = {
+    "BTCUSDT": "BTC-USD",
+    "ETHUSDT": "ETH-USD",
+    "PAXGUSDT": "GC=F",
+    "XAUUSDT": "GC=F",
+}
 
 
 def load_env(path: pathlib.Path) -> None:
@@ -62,10 +77,31 @@ def load_json(path: pathlib.Path, default):
         return default
 
 
+def state_path_for(cmd: str) -> pathlib.Path:
+    """Per-subcommand state file prevents concurrent cron jobs from overwriting each other."""
+    return BASE_DIR / f"state_{cmd}.json"
+
+
+def load_cmd_state(cmd: str) -> dict:
+    p = state_path_for(cmd)
+    if p.exists():
+        return load_json(p, {})
+    if LEGACY_STATE_PATH.exists():
+        return load_json(LEGACY_STATE_PATH, {})
+    return {}
+
+
 def save_json_atomic(path: pathlib.Path, data: dict) -> None:
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(data, ensure_ascii=False, indent=2))
+        os.replace(tmp_name, path)
+    except Exception:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
 
 
 def http_get_bytes(url: str, timeout: int = 12) -> bytes:
@@ -81,6 +117,34 @@ def http_get_json(url: str, timeout: int = 12):
 def now_local_str(tz_hours: int) -> str:
     tz = dt.timezone(dt.timedelta(hours=tz_hours))
     return dt.datetime.now(tz).strftime("%Y-%m-%d %H:%M")
+
+
+def resolve_symbol_pair(item: dict) -> tuple[str | None, str | None]:
+    """Resolve (fapi_symbol, yahoo_symbol) for fapi-first -> Yahoo-fallback routing."""
+    raw = str(item.get("symbol") or "").strip()
+    source = str(item.get("source") or "auto").strip().lower()
+    if source == "yahoo":
+        return None, str(item.get("yahoo_symbol") or raw)
+
+    fapi_sym = item.get("fapi_symbol")
+    if not fapi_sym:
+        if raw.endswith("USDT"):
+            fapi_sym = raw
+        elif re.fullmatch(r"[A-Z]{1,6}", raw):
+            fapi_sym = f"{raw}USDT"
+
+    yahoo_sym = item.get("yahoo_symbol")
+    if not yahoo_sym:
+        if raw in FAPI_TO_YAHOO_MAP:
+            yahoo_sym = FAPI_TO_YAHOO_MAP[raw]
+        elif raw.endswith("USDT"):
+            yahoo_sym = raw[:-4]
+        else:
+            yahoo_sym = raw
+
+    if source in ("binance", "fapi"):
+        return fapi_sym, None
+    return fapi_sym, yahoo_sym
 
 
 def send_email(subject: str, text_body: str, html_body: str | None = None) -> tuple[bool, str]:
@@ -157,20 +221,37 @@ def send_bark(
         return False, f"bark error: {e}"
 
 
-def fetch_binance_klines(symbol: str, interval: str, limit: int) -> list[dict]:
-    url = f"{BINANCE_VISION}/api/v3/klines?symbol={urllib.parse.quote(symbol)}&interval={interval}&limit={limit}"
+def fetch_fapi_klines(
+    symbol: str,
+    interval: str,
+    limit: int,
+    max_stale_hours: float = 72.0,
+) -> list[dict]:
+    """Fetch Binance U-margined Perpetual Futures klines with staleness guard."""
+    url = (
+        f"{BINANCE_FAPI}/fapi/v1/klines"
+        f"?symbol={urllib.parse.quote(symbol)}&interval={interval}&limit={limit}"
+    )
     rows = http_get_json(url)
+    if not isinstance(rows, list) or not rows:
+        raise ValueError(f"empty fapi klines for {symbol}")
     out = []
     for r in rows:
         out.append(
             {
                 "open_time": int(r[0]),
+                "ts": int(r[0]) // 1000,
                 "open": float(r[1]),
                 "high": float(r[2]),
                 "low": float(r[3]),
                 "close": float(r[4]),
                 "close_time": int(r[6]),
             }
+        )
+    age_ms = time.time() * 1000.0 - out[-1]["close_time"]
+    if max_stale_hours > 0 and age_ms > max_stale_hours * 3600.0 * 1000.0:
+        raise ValueError(
+            f"stale fapi klines for {symbol} (last candle closed {age_ms / 3600000.0:.1f}h ago)"
         )
     return out
 
@@ -210,6 +291,46 @@ def fetch_yahoo_candles(symbol: str, rng: str = "1y", interval: str = "1d") -> t
     return candles, meta
 
 
+def fetch_daily_closed_with_fallback(
+    item: dict,
+    min_closed_candles: int = 90,
+) -> tuple[list[dict], int, str, str]:
+    """Fetch closed 1d candles: try Binance Futures fapi first; fall back to Yahoo if missing or < min_closed_candles.
+
+    Returns (closed_candles, effective_annual_days, resolved_source, resolved_symbol).
+    """
+    fapi_sym, yahoo_sym = resolve_symbol_pair(item)
+    fapi_err: Exception | None = None
+
+    if fapi_sym:
+        try:
+            kl = fetch_fapi_klines(fapi_sym, "1d", 220)
+            if len(kl) >= 2:
+                kl = kl[:-1]  # drop incomplete current UTC day candle
+            if len(kl) >= min_closed_candles:
+                fapi_ann = int(item.get("fapi_annual_days", 365))
+                return kl, fapi_ann, "fapi", fapi_sym
+            fapi_err = ValueError(
+                f"{fapi_sym} has only {len(kl)} closed 1d fapi candles (<{min_closed_candles})"
+            )
+        except Exception as e:
+            fapi_err = e
+
+    if yahoo_sym:
+        kl, _ = fetch_yahoo_candles(yahoo_sym, rng="1y", interval="1d")
+        now_utc = dt.datetime.now(dt.timezone.utc)
+        if kl:
+            last_day = dt.datetime.fromtimestamp(kl[-1]["ts"], dt.timezone.utc).date()
+            if last_day == now_utc.date() and len(kl) >= 2:
+                kl = kl[:-1]
+        yahoo_ann = int(item.get("yahoo_annual_days", item.get("annual_days", 252)))
+        return kl, yahoo_ann, "yahoo", yahoo_sym
+
+    if fapi_err is not None:
+        raise fapi_err
+    raise ValueError(f"no valid data source for {item.get('symbol')}")
+
+
 def in_cooldown(state: dict, key: str, cooldown_minutes: int, now_ts: float) -> bool:
     last = (state.get("cooldowns") or {}).get(key, 0)
     return (now_ts - float(last)) < cooldown_minutes * 60
@@ -222,21 +343,23 @@ def mark_cooldown(state: dict, key: str, now_ts: float) -> None:
 def cmd_spike(cfg: dict, dry_run: bool) -> int:
     tz_h = int(cfg.get("timezone_offset_hours", 8))
     now_ts = time.time()
-    state = load_json(STATE_PATH, {})
+    state_file = state_path_for("spike")
+    state = load_cmd_state("spike")
     cd_crypto = int((cfg.get("cooldown_minutes") or {}).get("crypto", 60))
     cd_tradfi = int((cfg.get("cooldown_minutes") or {}).get("tradfi", 720))
     alerts: list[tuple[str, str, str]] = []  # (key, short_title, detail_line)
     errors: list[str] = []
 
-    # 1. Crypto + PAXG (24/7, Binance Vision mirror)
+    # 1. Crypto + 24/7 Perps (15m / 1h sudden move via Binance Futures fapi)
     spike_enabled = bool(cfg.get("spike_enabled", True))
     for item in (cfg.get("crypto_spike", []) if spike_enabled else []):
-        sym = item["symbol"]
+        fapi_sym, _ = resolve_symbol_pair(item)
+        sym = fapi_sym or item["symbol"]
         label = item.get("label", sym)
         th15 = float(item.get("pct_15m", 4.0))
         th1h = float(item.get("pct_1h", 6.0))
         try:
-            kl = fetch_binance_klines(sym, "15m", 5)
+            kl = fetch_fapi_klines(sym, "15m", 5)
             if len(kl) < 5:
                 continue
             cur = kl[-1]
@@ -271,45 +394,67 @@ def cmd_spike(cfg: dict, dry_run: bool) -> int:
         except Exception as e:
             errors.append(f"{sym}: {e}")
 
-    # 2. TradFi (DXY / USDJPY / SPY / QQQ) throttled to ~every 10 minutes
+    # 2. TradFi / Equity Perps (Binance Futures fapi FIRST, automatic Yahoo fallback)
     tradfi_interval = int(cfg.get("tradfi_poll_interval_seconds", 600))
     last_tradfi = float(state.get("last_tradfi_poll", 0))
     if spike_enabled and (dry_run or (now_ts - last_tradfi >= tradfi_interval)):
         state["last_tradfi_poll"] = now_ts
         for item in cfg.get("tradfi_spike", []):
-            sym = item["symbol"]
-            label = item.get("label", sym)
+            raw_sym = item["symbol"]
+            label = item.get("label", raw_sym)
             th1d = float(item.get("pct_1d", 2.0))
+            fapi_sym, yahoo_sym = resolve_symbol_pair(item)
             try:
-                candles, meta = fetch_yahoo_candles(sym, rng="5d", interval="1d")
-                if not candles:
-                    continue
-                last_c = candles[-1]
-                # Skip stale sessions (> 36h old)
-                if (now_ts - last_c["ts"]) > 36 * 3600 and not dry_run:
-                    continue
-                price = float(meta.get("regularMarketPrice") or last_c["close"])
-                if len(candles) >= 2:
-                    prev_close = candles[-2]["close"]
-                else:
-                    prev_close = float(meta.get("chartPreviousClose") or last_c["open"])
+                used_sym = raw_sym
+                price = None
+                prev_close = None
+                day_ts = None
+
+                if fapi_sym:
+                    try:
+                        kl = fetch_fapi_klines(fapi_sym, "1d", 2)
+                        if len(kl) >= 2:
+                            prev_close = kl[-2]["close"]
+                            price = kl[-1]["close"]
+                            day_ts = kl[-1]["ts"]
+                            used_sym = fapi_sym
+                    except Exception:
+                        price = None
+
+                if price is None or prev_close is None:
+                    if not yahoo_sym:
+                        raise ValueError(f"fapi unavailable and no yahoo fallback for {raw_sym}")
+                    candles, meta = fetch_yahoo_candles(yahoo_sym, rng="5d", interval="1d")
+                    if not candles:
+                        continue
+                    last_c = candles[-1]
+                    if (now_ts - last_c["ts"]) > 36 * 3600 and not dry_run:
+                        continue
+                    price = float(meta.get("regularMarketPrice") or last_c["close"])
+                    if len(candles) >= 2:
+                        prev_close = candles[-2]["close"]
+                    else:
+                        prev_close = float(meta.get("chartPreviousClose") or last_c["open"])
+                    day_ts = last_c["ts"]
+                    used_sym = yahoo_sym
+
                 chg_1d = (price - prev_close) / prev_close * 100.0
                 if abs(chg_1d) >= th1d:
-                    day_tag = dt.datetime.utcfromtimestamp(last_c["ts"]).strftime("%Y-%m-%d")
-                    k = f"spike:{sym}:1d:{day_tag}"
+                    day_tag = dt.datetime.fromtimestamp(day_ts, dt.timezone.utc).strftime("%Y-%m-%d")
+                    k = f"spike:{raw_sym}:1d:{day_tag}"
                     if dry_run or not in_cooldown(state, k, cd_tradfi, now_ts):
                         direction = "大涨" if chg_1d >= 0 else "大跌"
                         alerts.append(
                             (
                                 k,
                                 f"{label} 日内{direction} {chg_1d:+.2f}%",
-                                f"{label}({sym}) 日内: {chg_1d:+.2f}% (阈值 {th1d:.1f}%) 现价 {price:.4g} / 昨收 {prev_close:.4g}",
+                                f"{label}({used_sym}) 日内: {chg_1d:+.2f}% (阈值 {th1d:.1f}%) 现价 {price:.4g} / 昨收 {prev_close:.4g}",
                             )
                         )
             except Exception as e:
-                errors.append(f"{sym}: {e}")
+                errors.append(f"{raw_sym}: {e}")
 
-    # 3. One-shot horizontal price-level alerts (crypto via Binance Vision, TradFi via Yahoo)
+    # 3. One-shot horizontal price-level alerts (Binance Futures fapi FIRST, Yahoo fallback)
     fired_alert_ids = set(state.get("fired_price_alert_ids") or [])
     new_fired_ids = []
     normal_alerts: list[tuple[str, str, str]] = []
@@ -319,28 +464,38 @@ def cmd_spike(cfg: dict, dry_run: bool) -> int:
         aid = str(pa.get("id") or f"{pa['symbol']}:{pa['op']}:{pa['price']}")
         if aid in fired_alert_ids and not dry_run:
             continue
-        sym = pa["symbol"]
-        label = pa.get("label", sym)
+        raw_sym = pa["symbol"]
+        label = pa.get("label", raw_sym)
         op = pa["op"]  # "below" (<=) or "above" (>=)
         target = float(pa["price"])
-        source = pa.get("source", "binance" if sym.endswith("USDT") else "yahoo")
         level = pa.get("level", "critical")
         note = pa.get("note", "")
+        fapi_sym, yahoo_sym = resolve_symbol_pair(pa)
         try:
-            if source == "binance":
-                kl = fetch_binance_klines(sym, "1m", 2)
-                if not kl:
+            price = None
+            used_sym = raw_sym
+            if fapi_sym:
+                try:
+                    kl = fetch_fapi_klines(fapi_sym, "1m", 2)
+                    if kl:
+                        price = kl[-1]["close"]
+                        used_sym = fapi_sym
+                except Exception:
+                    if not yahoo_sym:
+                        raise
+            if price is None:
+                if not yahoo_sym:
                     continue
-                price = kl[-1]["close"]
-            else:
-                candles, meta = fetch_yahoo_candles(sym, rng="2d", interval="1d")
+                candles, meta = fetch_yahoo_candles(yahoo_sym, rng="2d", interval="1d")
                 if not candles:
                     continue
                 price = float(meta.get("regularMarketPrice") or candles[-1]["close"])
+                used_sym = yahoo_sym
+
             hit = (op == "below" and price <= target) or (op == "above" and price >= target)
             if hit:
                 op_txt = "跌破" if op == "below" else "涨破"
-                detail = f"{label}({sym}) 已{op_txt} {fmt_price(target)}，现价 {fmt_price(price)}" + (f"\n备注：{note}" if note else "")
+                detail = f"{label}({used_sym}) 已{op_txt} {fmt_price(target)}，现价 {fmt_price(price)}" + (f"\n备注：{note}" if note else "")
                 rec = (f"pa:{aid}", f"{label} 触及 {fmt_price(target)}", detail)
                 if level == "critical":
                     alerts.append(rec)
@@ -348,7 +503,7 @@ def cmd_spike(cfg: dict, dry_run: bool) -> int:
                     normal_alerts.append(rec)
                 new_fired_ids.append(aid)
         except Exception as e:
-            errors.append(f"price_alert:{sym}: {e}")
+            errors.append(f"price_alert:{raw_sym}: {e}")
 
     ts_str = now_local_str(tz_h)
     if alerts:
@@ -388,25 +543,25 @@ def cmd_spike(cfg: dict, dry_run: bool) -> int:
         print("ERRORS:", "; ".join(errors), file=sys.stderr)
 
     if not dry_run:
-        save_json_atomic(STATE_PATH, state)
+        save_json_atomic(state_file, state)
     return 0
 
 
 def compute_vol_metrics(candles: list[dict], annual_days: int, low_pct_threshold: float) -> dict | None:
-    # Need enough daily closed candles for rolling 30d RV across ~150+ days
+    # Need enough daily closed candles for rolling 14d RV percentile history
     if len(candles) < 90:
         return None
     closes = [c["close"] for c in candles]
     highs = [c["high"] for c in candles]
     lows = [c["low"] for c in candles]
 
-    # Log returns (14-day realized volatility window — validated over RV21/RV30 on 2020-2026)
+    # Log returns (14-day realized volatility window — sample stdev ddof=1)
     log_rets = [math.log(closes[i] / closes[i - 1]) for i in range(1, len(closes))]
     rv_series = []
     win = 14
     scale = math.sqrt(annual_days) * 100.0
     for i in range(win, len(log_rets) + 1):
-        rv_series.append(statistics.pstdev(log_rets[i - win : i]) * scale)
+        rv_series.append(statistics.stdev(log_rets[i - win : i]) * scale)
 
     lookback = min(180, len(rv_series))
     hist = rv_series[-lookback:]
@@ -439,8 +594,8 @@ def compute_vol_metrics(candles: list[dict], annual_days: int, low_pct_threshold
     return {
         "price": closes[-1],
         "chg_1d": chg_1d,
-        "rv30": cur_rv,
-        "rv30_pct": pct_rank,
+        "rv14": cur_rv,
+        "rv14_pct": pct_rank,
         "atr14_pct": atr14_pct,
         "low_streak": streak,
         "lookback_days": len(hist),
@@ -497,7 +652,6 @@ def fetch_rss_items(url: str, lookback_hours: int, keywords: list[str], max_item
                 pub_dt = None
         haystack = title + "\n" + desc
         hits = match_keywords(haystack, keywords)
-        # Keep a concise snippet
         snippet_lines = [ln.strip() for ln in desc.splitlines() if ln.strip() and not ln.strip().startswith("完整内容：") and "AI 生成" not in ln]
         snippet = " | ".join(snippet_lines[:3])
         if len(snippet) > 160:
@@ -518,7 +672,6 @@ def fetch_rss_items(url: str, lookback_hours: int, keywords: list[str], max_item
     if not chosen and allow_stale_fallback:
         chosen = all_parsed[: min(8, max_items)]
 
-    # Prioritize keyword matches, then newest first
     chosen.sort(key=lambda x: (1 if x["hits"] else 0, x["pub_dt"].timestamp() if x["pub_dt"] else 0), reverse=True)
     return chosen[:max_items]
 
@@ -532,7 +685,8 @@ def cmd_news(cfg: dict, dry_run: bool) -> int:
         print("news skipped (no rss.url)")
         return 0
 
-    state = load_json(STATE_PATH, {})
+    state_file = state_path_for("news")
+    state = load_cmd_state("news")
     seen_list = list(state.get("seen_realtime_guids") or [])
     seen_set = set(seen_list)
     initialized = bool(state.get("realtime_rss_initialized", False))
@@ -545,7 +699,7 @@ def cmd_news(cfg: dict, dry_run: bool) -> int:
         return 1
 
     keywords = list(rss_cfg.get("priority_keywords") or [])
-    push_all = bool(rss_cfg.get("realtime_push_all", True))
+    push_all = bool(rss_cfg.get("realtime_push_all", False))
     max_per_run = int(rss_cfg.get("realtime_max_per_run", 5))
 
     parsed = []
@@ -587,21 +741,27 @@ def cmd_news(cfg: dict, dry_run: bool) -> int:
     if not initialized and not dry_run:
         state["seen_realtime_guids"] = [it["guid"] for it in parsed][-400:]
         state["realtime_rss_initialized"] = True
-        save_json_atomic(STATE_PATH, state)
+        save_json_atomic(state_file, state)
         print(f"[{now_local_str(tz_h)}] news initialized with {len(parsed)} existing items")
         return 0
 
     new_items = [it for it in parsed if it["guid"] not in seen_set]
     if dry_run and not initialized:
-        new_items = parsed[:3]
-    if not push_all:
-        new_items = [it for it in new_items if it["hits"]]
+        new_items = [it for it in parsed if it["hits"]][:3] if not push_all else parsed[:3]
+    else:
+        if not push_all:
+            new_items = [it for it in new_items if it["hits"]]
 
-    # Send oldest-first so reading order matches timeline
     new_items.sort(key=lambda x: x["pub_dt"].timestamp() if x["pub_dt"] else 0)
     to_send = new_items[:max_per_run]
 
     if not to_send:
+        if not dry_run and not push_all:
+            # Record non-matching seen GUIDs too so we don't re-scan them forever
+            unseen_all = [it["guid"] for it in parsed if it["guid"] not in seen_set]
+            if unseen_all:
+                state["seen_realtime_guids"] = (seen_list + unseen_all)[-400:]
+                save_json_atomic(state_file, state)
         print(f"[{now_local_str(tz_h)}] news ok (0 new)")
         return 0
 
@@ -614,7 +774,6 @@ def cmd_news(cfg: dict, dry_run: bool) -> int:
         else:
             title = "方程式快讯"
         t_str = it["pub_dt"].astimezone(tz).strftime("%m-%d %H:%M") if it["pub_dt"] else now_local_str(tz_h)
-        # Drop duplicate first line from snippet if it repeats title, and format as clean short lines
         raw_lines = [ln.lstrip("*•- ").strip() for ln in it["snippet"].split(" | ") if ln.strip()]
         dedup_lines = [
             ln for ln in raw_lines
@@ -636,11 +795,14 @@ def cmd_news(cfg: dict, dry_run: bool) -> int:
         if ok:
             sent_guids.append(it["guid"])
 
-    # Also mark skipped overflow backlog as seen if BARK_KEY is configured and we already had > max_per_run
     if not dry_run and sent_guids:
-        all_done = sent_guids + [it["guid"] for it in new_items[max_per_run:]]
-        state["seen_realtime_guids"] = (seen_list + all_done)[-400:]
-        save_json_atomic(STATE_PATH, state)
+        unseen_non_sent = [
+            it["guid"] for it in parsed
+            if it["guid"] not in seen_set and it["guid"] not in set(sent_guids)
+            and (not push_all and not it["hits"] or it in new_items[max_per_run:])
+        ]
+        state["seen_realtime_guids"] = (seen_list + sent_guids + unseen_non_sent)[-400:]
+        save_json_atomic(state_file, state)
     return 0
 
 
@@ -649,54 +811,35 @@ def cmd_digest(cfg: dict, dry_run: bool) -> int:
     tz = dt.timezone(dt.timedelta(hours=tz_h))
     low_pct = float(cfg.get("low_vol_percentile", 25))
     warn_streak = int(cfg.get("low_vol_warn_streak_days", 5))
-    state = load_json(STATE_PATH, {})
+    state_file = state_path_for("digest")
+    state = load_cmd_state("digest")
     seen_list = state.get("seen_rss_guids", [])
     seen_set = set(seen_list)
 
     vol_rows = []
     errors = []
 
-    # Crypto + PAXG daily candles (closed only)
-    for item in cfg.get("digest_crypto", []):
-        sym = item["symbol"]
-        label = item.get("label", sym)
-        ann = int(item.get("annual_days", 365))
+    all_digest_items = list(cfg.get("digest_crypto", [])) + list(cfg.get("digest_tradfi", []))
+    for item in all_digest_items:
+        raw_sym = item["symbol"]
+        label = item.get("label", raw_sym)
         try:
-            kl = fetch_binance_klines(sym, "1d", 220)
-            if len(kl) >= 2:
-                kl = kl[:-1]  # drop incomplete current day candle
-            m = compute_vol_metrics(kl, ann, low_pct)
+            kl, eff_ann, src_used, resolved_sym = fetch_daily_closed_with_fallback(
+                item, min_closed_candles=90
+            )
+            m = compute_vol_metrics(kl, eff_ann, low_pct)
             if m:
                 m["label"] = label
-                m["symbol"] = sym
+                m["symbol"] = resolved_sym
+                m["source"] = src_used
                 vol_rows.append(m)
         except Exception as e:
-            errors.append(f"{sym}: {e}")
-
-    # TradFi daily candles (closed only)
-    for item in cfg.get("digest_tradfi", []):
-        sym = item["symbol"]
-        label = item.get("label", sym)
-        ann = int(item.get("annual_days", 252))
-        try:
-            kl, _ = fetch_yahoo_candles(sym, rng="1y", interval="1d")
-            now_utc = dt.datetime.now(dt.timezone.utc)
-            if kl:
-                last_day = dt.datetime.fromtimestamp(kl[-1]["ts"], dt.timezone.utc).date()
-                if last_day == now_utc.date() and len(kl) >= 2:
-                    kl = kl[:-1]
-            m = compute_vol_metrics(kl, ann, low_pct)
-            if m:
-                m["label"] = label
-                m["symbol"] = sym
-                vol_rows.append(m)
-        except Exception as e:
-            errors.append(f"{sym}: {e}")
+            errors.append(f"{raw_sym}: {e}")
 
     # Status labeling
     low_vol_alerts = []
     for m in vol_rows:
-        p = m["rv30_pct"]
+        p = m["rv14_pct"]
         st = m["low_streak"]
         if p <= low_pct and st >= warn_streak:
             m["status"] = f"⚠️ 低波动安乐区 (连续{st}天)"
@@ -733,10 +876,10 @@ def cmd_digest(cfg: dict, dry_run: bool) -> int:
     if low_vol_alerts:
         lines.append(f"【安乐区提醒】{', '.join(low_vol_alerts)} 处于近半年低波动底部且持续 >= {warn_streak} 天。注意检查杠杆和止损，别拿低波 ATR 硬放大仓位。")
         lines.append("")
-    lines.append("【一、波动率环境监控（14日实现波动率 / 近半年分位 / ATR14%）】")
+    lines.append("【一、波动率环境监控（14日实现波动率 RV14 / 近半年分位 / ATR14%）】")
     for m in vol_rows:
         lines.append(
-            f"- {m['label']}: 现价 {fmt_price(m['price'])} ({m['chg_1d']:+.2f}%) | RV30={m['rv30']:.1f}% (P{m['rv30_pct']:.0f}) | ATR14={m['atr14_pct']:.2f}% | {m['status']}"
+            f"- {m['label']} [{m['source']}]: 现价 {fmt_price(m['price'])} ({m['chg_1d']:+.2f}%) | RV14={m['rv14']:.1f}% (P{m['rv14_pct']:.0f}) | ATR14={m['atr14_pct']:.2f}% | {m['status']}"
         )
     lines.append("")
     lines.append(f"【二、方程式新闻 BWEnews 近24h（共 {len(rss_items)} 条）】")
@@ -758,9 +901,9 @@ def cmd_digest(cfg: dict, dry_run: bool) -> int:
     for m in vol_rows:
         tr_html.append(
             f"<tr>"
-            f"<td style='padding:6px 10px;border-bottom:1px solid #eee;'><b>{html.escape(m['label'])}</b></td>"
+            f"<td style='padding:6px 10px;border-bottom:1px solid #eee;'><b>{html.escape(m['label'])}</b> <span style='color:#999;font-size:11px;'>({html.escape(m['source'])})</span></td>"
             f"<td style='padding:6px 10px;border-bottom:1px solid #eee;text-align:right;'>{fmt_price(m['price'])} ({m['chg_1d']:+.2f}%)</td>"
-            f"<td style='padding:6px 10px;border-bottom:1px solid #eee;text-align:right;'>{m['rv30']:.1f}% (P{m['rv30_pct']:.0f})</td>"
+            f"<td style='padding:6px 10px;border-bottom:1px solid #eee;text-align:right;'>{m['rv14']:.1f}% (P{m['rv14_pct']:.0f})</td>"
             f"<td style='padding:6px 10px;border-bottom:1px solid #eee;text-align:right;'>{m['atr14_pct']:.2f}%</td>"
             f"<td style='padding:6px 10px;border-bottom:1px solid #eee;'>{html.escape(m['status'])}</td>"
             f"</tr>"
@@ -791,20 +934,20 @@ def cmd_digest(cfg: dict, dry_run: bool) -> int:
         f"<div style='font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;max-width:720px;color:#222;line-height:1.5;'>"
         f"<h2 style='margin:0 0 12px;'>晨报 {date_str}</h2>"
         f"{banner}"
-        f"<h3 style='margin:16px 0 8px;'>一、波动率环境（14日实现波动率 / 近半年分位 / ATR14%）</h3>"
+        f"<h3 style='margin:16px 0 8px;'>一、波动率环境（14日实现波动率 RV14 / 近半年分位 / ATR14%）</h3>"
         f"<table style='border-collapse:collapse;width:100%;font-size:14px;'>"
         f"<tr style='background:#f6f8fa;text-align:left;'>"
         f"<th style='padding:6px 10px;'>标的</th><th style='padding:6px 10px;text-align:right;'>收盘价</th>"
-        f"<th style='padding:6px 10px;text-align:right;'>RV30 (分位)</th><th style='padding:6px 10px;text-align:right;'>ATR14%</th>"
+        f"<th style='padding:6px 10px;text-align:right;'>RV14 (分位)</th><th style='padding:6px 10px;text-align:right;'>ATR14%</th>"
         f"<th style='padding:6px 10px;'>状态</th></tr>"
         f"{''.join(tr_html)}</table>"
         f"<h3 style='margin:20px 0 8px;'>二、方程式新闻 BWEnews（近 24h，关键词优先）</h3>"
         f"<ul style='padding-left:18px;font-size:14px;'>{''.join(rss_html)}</ul>"
-        f"<p style='color:#999;font-size:12px;margin-top:20px;'>仅作信息聚合与环境提示，不构成交易建议。数据源：Binance Vision / Yahoo Finance / 方程式新闻公开 RSS。</p>"
+        f"<p style='color:#999;font-size:12px;margin-top:20px;'>仅作信息聚合与环境提示，不构成交易建议。数据源：Binance Futures (fapi) 优先 / Yahoo Finance 自动回退 / 方程式新闻公开 RSS。</p>"
         f"</div>"
     )
 
-    # Yesterday complete UTC day checks for BTC/ETH:
+    # Yesterday complete UTC day checks for BTC/ETH via Binance Futures fapi:
     # 1) >=17/24 red 1h candles AND ret <= -5% (no-resistance selloff)
     # 2) |day_ret| >= 10% (BTC) / 12% (ETH) (full-day steady giant pump/dump missed by 1h spikes)
     exhaust_alerts = []
@@ -820,7 +963,7 @@ def cmd_digest(cfg: dict, dry_run: bool) -> int:
             continue
         label = item.get("label", sym)
         try:
-            url = f"{BINANCE_VISION}/api/v3/klines?symbol={urllib.parse.quote(sym)}&interval=1h&startTime={y_start}&endTime={y_end}&limit=24"
+            url = f"{BINANCE_FAPI}/fapi/v1/klines?symbol={urllib.parse.quote(sym)}&interval=1h&startTime={y_start}&endTime={y_end}&limit=24"
             rows = http_get_json(url)
             if len(rows) == 24:
                 reds = sum(1 for r in rows if float(r[4]) < float(r[1]))
@@ -839,10 +982,11 @@ def cmd_digest(cfg: dict, dry_run: bool) -> int:
         "COMEX黄金(GC=F)": "GC=F",
         "美元指数(DXY)": "DXY",
         "USD/JPY": "USDJPY",
+        "Anthropic(ANT)": "ANT",
     }
     bark_vol_lines = []
     for m in vol_rows:
-        p = m["rv30_pct"]
+        p = m["rv14_pct"]
         st = m["low_streak"]
         if p <= low_pct and st >= warn_streak:
             icon, extra = "⚠️", f"·{st}d"
@@ -865,7 +1009,7 @@ def cmd_digest(cfg: dict, dry_run: bool) -> int:
         bark_title = f"⚠️ 低波提示 · 晨报 {short_date}"
     else:
         bark_title = f"波动率晨报 · {short_date}"
-    bark_body = "\n".join(bark_vol_lines) + "\n\n近半年波动分位｜低波连趴勿加杠杆"
+    bark_body = "\n".join(bark_vol_lines) + "\n\n近半年RV14分位｜低波连趴勿加杠杆"
     if low_vol_alerts:
         bark_body = f"低波安乐区：{', '.join(low_vol_alerts)}\n\n" + bark_body
     if big_day_alerts:
@@ -876,6 +1020,8 @@ def cmd_digest(cfg: dict, dry_run: bool) -> int:
         print("=== DRY-RUN BARK DIGEST ===")
         print(bark_title)
         print(bark_body)
+        if errors:
+            print("ERRORS:", "; ".join(errors), file=sys.stderr)
         return 0
     ok_email, msg_email = send_email(subject, text_body, html_body)
     ok_bark, msg_bark = send_bark(bark_title, bark_body, level="passive", group="market-vol")
@@ -883,7 +1029,7 @@ def cmd_digest(cfg: dict, dry_run: bool) -> int:
     if ok_email or ok_bark:
         new_seen = (seen_list + [it["guid"] for it in rss_items])[-300:]
         state["seen_rss_guids"] = new_seen
-        save_json_atomic(STATE_PATH, state)
+        save_json_atomic(state_file, state)
     return 0 if (ok_email or ok_bark) else 1
 
 

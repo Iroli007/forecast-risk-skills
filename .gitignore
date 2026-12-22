@@ -3,3 +3,5 @@ __pycache__/
 .DS_Store
 *.swp
 .env
+market-sentinel/state*.json
+market-sentinel/*.log

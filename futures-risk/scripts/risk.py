@@ -74,10 +74,33 @@ def _percentile(sorted_vals: list[float], q: float) -> float:
     return sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac
 
 
+def _parse_trade_timestamp(raw: str) -> tuple[dt.date, dt.datetime | None]:
+    """Parse 'YYYY-MM-DD' or 'YYYY-MM-DDTHH:MM[:SS]' into (date, optional naive datetime)."""
+    s = raw.strip()
+    if "T" in s or " " in s:
+        norm = s.replace(" ", "T")
+        parsed_dt = dt.datetime.fromisoformat(norm)
+        if parsed_dt.tzinfo is not None:
+            parsed_dt = parsed_dt.astimezone().replace(tzinfo=None)
+        return parsed_dt.date(), parsed_dt
+    return dt.date.fromisoformat(s), None
+
+
+def _format_trade_timestamp(trade_date: str | None) -> str:
+    """Format timestamp cleanly (default: current local minute 'YYYY-MM-DDTHH:MM')."""
+    if not trade_date:
+        return dt.datetime.now().strftime("%Y-%m-%dT%H:%M")
+    d, dt_obj = _parse_trade_timestamp(trade_date)
+    if dt_obj is not None:
+        return dt_obj.strftime("%Y-%m-%dT%H:%M")
+    return d.isoformat()
+
+
 def _evaluate_tier1_status(
     rows: list[dict[str, Any]],
     today: dt.date,
     strategy: str | None = None,
+    require_explicit_strategy: bool = False,
 ) -> dict[str, Any]:
     """Unified Tier-0 -> Tier-1 eligibility check shared by trade guardrails & audit."""
     disc_by_strat: dict[str, list[dict[str, Any]]] = {s: [] for s in VALID_STRATEGIES}
@@ -105,7 +128,7 @@ def _evaluate_tier1_status(
         if r["disciplined"]:
             continue
         try:
-            rd = dt.date.fromisoformat(r["date"])
+            rd, _ = _parse_trade_timestamp(r["date"])
         except Exception:
             continue
         if 0 <= (today - rd).days <= 30:
@@ -116,6 +139,10 @@ def _evaluate_tier1_status(
     if strategy is not None:
         strat_disc_n = strat_counts.get(strategy, 0)
         tier1_ready = (strategy in qualifying) and discipline_clean
+    elif require_explicit_strategy:
+        # Hot-path without --strategy defaults strictly to TIER_0 (prevents borrowing another strategy's badge)
+        strat_disc_n = 0
+        tier1_ready = False
     else:
         strat_disc_n = best_strat_disc_n
         tier1_ready = bool(qualifying) and discipline_clean
@@ -139,8 +166,13 @@ def _check_journal_guardrails(
     strategy: str | None,
     reversal: bool,
     prev_risk_pct: float | None,
+    now_dt: dt.datetime | None = None,
 ) -> dict[str, Any]:
-    """Read 实盘流水.csv to deterministically enforce circuit breakers, Tier-0/1 locks & reversal bounds."""
+    """Read 实盘流水.csv to deterministically enforce circuit breakers, Tier-0/1 locks & reversal bounds.
+
+    Supports both legacy 'YYYY-MM-DD' dates and minute-level 'YYYY-MM-DDTHH:MM' timestamps
+    (applying a rolling 16h anti-midnight-reset window for daily breakers + exact 24h/72h/7d windows).
+    """
     csv_path = Path(journal_dir) / JOURNAL_CSV_NAME
     journal_checked = csv_path.is_file()
     rows = _load_journal_rows(journal_dir) if journal_checked else []
@@ -150,7 +182,8 @@ def _check_journal_guardrails(
 
     today_losses = 0
     today_pnl_pct = 0.0
-    week_pnl_pct = 0.0
+    iso_week_pnl_pct = 0.0
+    rolling_7d_pnl_pct = 0.0
     had_loss_24h = False
     had_aplus_loss_72h = False
     had_reversal_loss_today = False
@@ -158,29 +191,60 @@ def _check_journal_guardrails(
 
     for r in rows:
         try:
-            rd = dt.date.fromisoformat(r["date"])
+            rd, r_dt = _parse_trade_timestamp(r["date"])
         except Exception:
             continue
+
+        if now_dt is not None and r_dt is not None:
+            delta_sec = (now_dt - r_dt).total_seconds()
+            if delta_sec < -60:
+                continue
+            in_daily = (rd == today) or (0 <= delta_sec <= 16 * 3600)
+            in_24h = 0 <= delta_sec <= 24 * 3600
+            in_72h = 0 <= delta_sec <= 72 * 3600
+            in_7d = 0 <= delta_sec <= 7 * 86400
+        else:
+            if rd > today:
+                continue
+            in_daily = rd == today
+            in_24h = rd in (today, yesterday)
+            in_72h = 0 <= (today - rd).days <= 3
+            in_7d = 0 <= (today - rd).days < 7
+
         pnl_pct = r["risk_pct"] * r["realized_r"]
         is_loss = r["realized_r"] < 0
-        if rd == today:
+        if in_daily:
             today_pnl_pct += pnl_pct
             if is_loss:
                 today_losses += 1
                 last_loss_risk_pct = r["risk_pct"]
                 if r["tier"] == "reversal":
                     had_reversal_loss_today = True
-        if rd in (today, yesterday) and is_loss:
+        if in_24h and is_loss:
             had_loss_24h = True
             last_loss_risk_pct = r["risk_pct"]
-        if is_loss and r["tier"] == "a_plus" and 0 <= (today - rd).days <= 3:
+        if is_loss and r["tier"] == "a_plus" and in_72h:
             had_aplus_loss_72h = True
         if rd.isocalendar()[:2] == cur_iso_week:
-            week_pnl_pct += pnl_pct
+            iso_week_pnl_pct += pnl_pct
+        if in_7d:
+            rolling_7d_pnl_pct += pnl_pct
 
-    t1 = _evaluate_tier1_status(rows, today=today, strategy=strategy)
+    week_pnl_pct = min(iso_week_pnl_pct, rolling_7d_pnl_pct)
+
+    t1 = _evaluate_tier1_status(
+        rows,
+        today=today,
+        strategy=strategy,
+        require_explicit_strategy=True,
+    )
     tier_level = t1["tier_level"]
     strat_disc_n = t1["strategy_disciplined_count"]
+    strat_hint = (
+        f" (tip: pass --strategy {t1['qualifying_strategies'][0]} explicitly to activate Tier-1 permissions)"
+        if (strategy is None and t1["qualifying_strategies"] and t1["recent_10_zero_violations"] and t1["no_violation_last_30d"])
+        else ""
+    )
 
     resolved_prev = prev_risk_pct
     if reversal and resolved_prev is None and last_loss_risk_pct is not None:
@@ -192,17 +256,18 @@ def _check_journal_guardrails(
     if today_losses >= 3 or today_pnl_pct <= -0.03 + 1e-9 or had_reversal_loss_today:
         hard_lock = "LOCKED_DAILY_CIRCUIT_BREAKER"
         g_warnings.append(
-            f"HARD LOCK: today has {today_losses} loss(es) and {today_pnl_pct:+.2%} PnL (daily limit: 3 losses, reversal double-stop, or -3%); STOP TRADING TODAY"
+            f"HARD LOCK: active daily/16h window has {today_losses} loss(es) and {today_pnl_pct:+.2%} PnL (daily limit: 3 losses, reversal double-stop, or -3%); STOP TRADING"
         )
     elif week_pnl_pct <= -0.06 + 1e-9:
         hard_lock = "LOCKED_WEEKLY_CIRCUIT_BREAKER"
         g_warnings.append(
-            f"HARD LOCK: this week PnL is {week_pnl_pct:+.2%} (<= -6% weekly limit); PAUSE LIVE TRADING THIS WEEK"
+            f"HARD LOCK: weekly/7d PnL is {week_pnl_pct:+.2%} (<= -6% weekly limit); PAUSE LIVE TRADING THIS WEEK"
         )
     elif reversal and tier_level == "TIER_0":
         hard_lock = "REJECT_TIER0_NO_REVERSAL"
         g_warnings.append(
             "Tier-0 (治上头期) BLOCKS immediate stop-out reversal: cool down at least 1 main-timeframe candle (4H) and evaluate as an independent normal trade"
+            + strat_hint
         )
     elif reversal and resolved_prev is None:
         hard_lock = "REJECT_REVERSAL_MISSING_PREV_LOSS"
@@ -222,17 +287,19 @@ def _check_journal_guardrails(
     elif tier_level == "TIER_0" and tier_norm == "a_plus" and risk_pct > 0.03 + 1e-9:
         hard_lock = "REJECT_TIER0_RISK_CAP_EXCEEDED"
         g_warnings.append(
-            f"Tier-0 (<30 disciplined +EV trades or recent violation) hard-caps A+ risk_pct at 3.00% (got {risk_pct:.2%})"
+            f"Tier-0 (<30 disciplined +EV trades or omitted --strategy) hard-caps A+ risk_pct at 3.00% (got {risk_pct:.2%})"
+            + strat_hint
         )
     elif tier_level == "TIER_0" and tier_norm == "normal" and risk_pct > 0.02 + 1e-9:
         hard_lock = "REJECT_TIER0_RISK_CAP_EXCEEDED"
         g_warnings.append(
-            f"Tier-0 (<30 disciplined +EV trades or recent violation) hard-caps normal risk_pct at 2.00% (recommended 1.00%, got {risk_pct:.2%})"
+            f"Tier-0 (<30 disciplined +EV trades or omitted --strategy) hard-caps normal risk_pct at 2.00% (recommended 1.00%, got {risk_pct:.2%})"
+            + strat_hint
         )
 
     return {
         "journal_checked": journal_checked,
-        "today": today.isoformat(),
+        "today": now_dt.strftime("%Y-%m-%dT%H:%M") if now_dt is not None else today.isoformat(),
         "today_losses": today_losses,
         "today_pnl_pct": _round(today_pnl_pct, 4),
         "week_pnl_pct": _round(week_pnl_pct, 4),
@@ -312,11 +379,13 @@ def calc_trade(
 
     stop_dist = abs(entry - stop)
     target_dist = abs(target - entry)
-    fee_dist = entry * (fee_bps / 10000.0)
+    half_fee_rate = (fee_bps / 2.0) / 10000.0
+    stop_fee_dist = (entry + stop) * half_fee_rate
+    target_fee_dist = (entry + target) * half_fee_rate
     funding_dist = entry * (funding_bps_day * days / 10000.0)
-    # Stop side NEVER shrinks below fee_dist when receiving negative funding (never upsize on uncollected funding)
-    stop_cost_dist = fee_dist + max(0.0, funding_dist)
-    target_cost_dist = fee_dist + funding_dist
+    # Stop side NEVER shrinks below stop_fee_dist when receiving negative funding (never upsize on uncollected funding)
+    stop_cost_dist = stop_fee_dist + max(0.0, funding_dist)
+    target_cost_dist = target_fee_dist + funding_dist
 
     raw_rr = target_dist / stop_dist
     effective_stop = stop_dist + stop_cost_dist
@@ -331,10 +400,13 @@ def calc_trade(
 
     warnings: list[str] = []
 
-    # Partial TP & breakeven trail levels (supports user-defined structure --tp1 & --partial-pct)
+    # Partial TP & exact round-trip fee breakeven trail stop (excludes future unincurred holding-period funding)
     ref_1_5r = entry + sgn * (1.5 * effective_stop + target_cost_dist)
     ref_2_0r = entry + sgn * (2.0 * effective_stop + target_cost_dist)
-    be_trail_stop = entry + sgn * stop_cost_dist
+    if direction == "LONG":
+        be_trail_stop = entry * (1.0 + half_fee_rate) / max(1e-9, 1.0 - half_fee_rate)
+    else:
+        be_trail_stop = entry * max(0.0, 1.0 - half_fee_rate) / (1.0 + half_fee_rate)
 
     exit_plan: dict[str, Any] = {
         "partial_close_pct": _round(partial_pct, 4),
@@ -344,7 +416,8 @@ def calc_trade(
         if (direction == "LONG" and tp1 <= entry) or (direction == "SHORT" and tp1 >= entry):
             raise ValueError(f"tp1 ({tp1}) must lie on the profit side of entry ({entry}) for {direction}")
         tp1_dist = abs(tp1 - entry)
-        tp1_net_dist = tp1_dist - target_cost_dist
+        tp1_fee_dist = (entry + tp1) * half_fee_rate
+        tp1_net_dist = tp1_dist - (tp1_fee_dist + funding_dist)
         tp1_net_r = tp1_net_dist / effective_stop
         locked_r = tp1_net_r * partial_pct
         blended_effective_rr = partial_pct * tp1_net_r + (1.0 - partial_pct) * full_target_effective_rr
@@ -384,7 +457,11 @@ def calc_trade(
     hard_lock: str | None = None
     effective_prev_risk_pct = prev_risk_pct
     if journal_dir is not None:
-        today_d = dt.date.fromisoformat(today_str.strip()) if today_str else dt.date.today()
+        if today_str:
+            today_d, now_dt = _parse_trade_timestamp(today_str)
+        else:
+            now_dt = dt.datetime.now()
+            today_d = now_dt.date()
         journal_state = _check_journal_guardrails(
             journal_dir=journal_dir,
             today=today_d,
@@ -393,6 +470,7 @@ def calc_trade(
             strategy=strategy,
             reversal=reversal,
             prev_risk_pct=prev_risk_pct,
+            now_dt=now_dt,
         )
         hard_lock = journal_state["hard_lock"]
         effective_prev_risk_pct = journal_state["resolved_prev_risk_pct"]
@@ -1178,7 +1256,7 @@ def log_trade(
         raise ValueError("risk_pct must be in (0, 0.25]")
     if planned_rr <= 0:
         raise ValueError("planned_rr must be positive")
-    d_str = dt.date.fromisoformat(trade_date.strip()).isoformat() if trade_date else dt.date.today().isoformat()
+    d_str = _format_trade_timestamp(trade_date)
     clean_note = note.replace("\r\n", " ").replace("\n", " ").strip()
 
     csv_path = _ensure_journal_csv(journal_dir)
@@ -1277,9 +1355,20 @@ def run_self_tests() -> None:
         entry=100, stop=95, target=115, capital=10000, risk_pct=0.01, fee_bps=20, days=5, funding_bps_day=-10,
         journal_dir=None,
     )
-    # fee_dist = 0.20, stop_dist = 5.0 -> effective_stop must stay 5.20 (NOT shrink to 4.70)
-    assert math.isclose(r_neg_f["sizing"]["position_units"], 100.0 / 5.20, rel_tol=1e-5)
+    # stop_fee_dist = (100 + 95) * 0.001 = 0.195, stop_dist = 5.0 -> effective_stop must stay 5.195 (NOT shrink to 4.695)
+    assert math.isclose(r_neg_f["sizing"]["position_units"], 100.0 / 5.195, rel_tol=1e-5)
     assert r_neg_f["exit_plan"]["breakeven_trail_stop_after_partial"] >= 100.20 - 1e-6
+
+    # Test 1d: Wide-trend fee scales with actual exit price & TP1 breakeven stop excludes unincurred future funding
+    r_wide = calc_trade(
+        entry=100, stop=80, target=200, capital=10000, risk_pct=0.01, fee_bps=20, days=20, funding_bps_day=5,
+        journal_dir=None,
+    )
+    # target_fee_dist = (100 + 200) * 0.001 = 0.30, funding_dist = 1.0 -> effective_target = 100 - 1.30 = 98.70
+    # stop_fee_dist = (100 + 80) * 0.001 = 0.18, funding_dist = 1.0 -> effective_stop = 20 + 1.18 = 21.18
+    assert math.isclose(r_wide["geometry"]["full_target_effective_rr"], 98.70 / 21.18, rel_tol=1e-4)
+    # Breakeven trail stop after TP1 only covers round-trip fee (~100.2002), NOT +1.00 of 20-day future funding
+    assert math.isclose(r_wide["exit_plan"]["breakeven_trail_stop_after_partial"], 100.2002, abs_tol=1e-4)
 
     # Test 2: Reversal bounds (0.8x-1.1x passes in dry-run; >1.1x revenge martingale rejected)
     r_rev_ok = calc_trade(entry=100, stop=95, target=115, risk_pct=0.011, prev_risk_pct=0.01, fee_bps=0, journal_dir=None)
@@ -1472,7 +1561,54 @@ def run_self_tests() -> None:
         assert r_t1_rev_ok["gates"]["verdict"] == "PASS"
         assert math.isclose(r_t1_rev_ok["reversal_check"]["prev_risk_pct"], 0.02, rel_tol=1e-6)
 
-    print(json.dumps({"self_test": "PASSED", "tests_run": 29}, ensure_ascii=False))
+        # Hot-path omitting --strategy defaults strictly to TIER_0 (cannot borrow 趋势波段 badge on unlabeled trade)
+        r_hot_strict = calc_trade(
+            entry=100, stop=95, target=115, capital=10000, risk_pct=0.025, strategy=None,
+            fee_bps=0, journal_dir=tmp_t1, today_str="2026-12-18",
+        )
+        assert r_hot_strict["journal_guardrails"]["tier_level"] == "TIER_0"
+        assert r_hot_strict["gates"]["verdict"] == "REJECT_TIER0_RISK_CAP_EXCEEDED"
+
+    # Test 10: Minute-timestamp rolling window blocks cross-midnight tilt (23:50 -> 00:10) & enforces exact 24h A+ cooldown
+    with tempfile.TemporaryDirectory() as tmp_ts:
+        log_trade(
+            symbol="BTCUSDT", direction="LONG", source="纯裸K无观点", strategy="趋势波段",
+            risk_pct=0.015, planned_rr=2.5, realized_r=-1.0, disciplined=True,
+            trade_date="2026-12-20T23:40", journal_dir=tmp_ts, auto_audit=False,
+        )
+        log_trade(
+            symbol="BTCUSDT", direction="SHORT", source="纯裸K无观点", strategy="趋势波段",
+            risk_pct=0.015, planned_rr=2.5, realized_r=-1.0, disciplined=True,
+            trade_date="2026-12-20T23:55", journal_dir=tmp_ts, auto_audit=False,
+        )
+        # 15 minutes later across midnight (00:10): -3.0% in 16h rolling window MUST STILL HARD LOCK!
+        r_mid_lock = calc_trade(
+            entry=100, stop=95, target=115, capital=10000, risk_pct=0.01, fee_bps=0,
+            journal_dir=tmp_ts, today_str="2026-12-21T00:10",
+        )
+        assert r_mid_lock["gates"]["verdict"] == "LOCKED_DAILY_CIRCUIT_BREAKER"
+        assert "sizing" not in r_mid_lock
+
+        # 19 hours later (next evening 19:00): 16h daily breaker cleared -> normal trade PASS, but 24h A+ lock still active
+        r_next_eve_norm = calc_trade(
+            entry=100, stop=95, target=115, capital=10000, risk_pct=0.01, fee_bps=0,
+            journal_dir=tmp_ts, today_str="2026-12-21T19:00",
+        )
+        assert r_next_eve_norm["gates"]["verdict"] == "PASS"
+        r_next_eve_aplus = calc_trade(
+            entry=100, stop=95, target=120, capital=10000, risk_pct=0.02, tier="a_plus", fee_bps=0,
+            journal_dir=tmp_ts, today_str="2026-12-21T19:00",
+        )
+        assert r_next_eve_aplus["gates"]["verdict"] == "REJECT_A_PLUS_24H_LOSS_LOCK"
+
+        # 24h20m later (2026-12-22T00:15): exact 24h elapsed -> A+ unlocked (not over-locked to 48h!)
+        r_after_24h_aplus = calc_trade(
+            entry=100, stop=95, target=120, capital=10000, risk_pct=0.02, tier="a_plus", fee_bps=0,
+            journal_dir=tmp_ts, today_str="2026-12-22T00:15",
+        )
+        assert r_after_24h_aplus["gates"]["verdict"] == "PASS"
+
+    print(json.dumps({"self_test": "PASSED", "tests_run": 35}, ensure_ascii=False))
 
 
 def main() -> int:

@@ -33,12 +33,12 @@
 
 ## 配套独立工具（非 Skill）
 
-### 3. [`market-sentinel`](./market-sentinel/) — 纯 Bark 零依赖 VPS 行情与快讯哨兵
-独立于两个 Skill 的轻量级 `cron` 守护脚本（纯 Python 标准库，零 `pip install`，**只需填一个 `BARK_KEY` 即可免 VPN 推送至 iPhone**）：
-- **`news`（每 2 分钟）**：实时抓取 BWEnews 公开 RSS，命中关键词带 `【重点:...】` 标记，点击直达原文（普通通知，绝不强响铃）；
-- **`spike`（每 2 分钟）**：极端波动强提醒（Bark `critical + call=1`）+ 单次水平价格位提醒（`price_alerts`，默认 `spike_enabled: false` 按需开启）；
+### 3. [`market-sentinel`](./market-sentinel/) — 纯 Bark 零依赖 VPS 合约行情与快讯哨兵
+独立于两个 Skill 的轻量级 `cron` 守护脚本（纯 Python 标准库，零 `pip install`，**只需填一个 `BARK_KEY` 即可推送至 iPhone**；所有行情**优先拉取币安 U 本位永续合约 `fapi`**，缺失或新上合约历史不足 90 天时**自动回退 Yahoo Finance**，各子命令独立状态文件零并发冲突）：
+- **`news`（每 2 分钟）**：实时抓取 BWEnews 公开 RSS，默认仅推命中核心关键词的快讯（标题带 `重点 · 关键词`），点击直达原文（普通通知，绝不强响铃）；
+- **`spike`（每 2 分钟）**：币安合约（含美股永续 `SPYUSDT` / `QQQUSDT` / `NVDAUSDT` / `ANTUSDT`）+ 外汇指数极端波动强提醒（Bark `critical + call=1`）+ 单次水平价格位提醒（`price_alerts`，默认 `spike_enabled: false` 按需开启）；
 - **`digest`（每天北京时间 08:30）**：静默推一条 `RV14` 近半年波动率分位晨报，并附带 `≥17/24` 根 `1h` 阴线（且日跌 `≤ -5%`）与极端单日涨跌检测；
-- 部署与参数说明见 [`market-sentinel/README.md`](./market-sentinel/README.md)，真实 `.env` 已在 `.gitignore` 中忽略，严禁提交密钥。
+- 部署与参数说明见 [`market-sentinel/README.md`](./market-sentinel/README.md)，真实 `.env` 与 `state*.json` 已在 `.gitignore` 中忽略，严禁提交密钥。
 
 ## 快速安装与使用
 
@@ -59,6 +59,7 @@ export FUTURES_JOURNAL_DIR="/path/to/your/ObsidianVault/04-期货实盘与归因
 ```bash
 python3 superforecasting/scripts/calc.py test
 python3 futures-risk/scripts/risk.py test
+python3 futures-risk/scripts/ledger.py test
 ```
 
 ## License
