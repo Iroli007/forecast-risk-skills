@@ -189,10 +189,10 @@ def _check_journal_guardrails(
     hard_lock: str | None = None
     g_warnings: list[str] = []
 
-    if today_losses >= 2 or today_pnl_pct <= -0.03 + 1e-9 or had_reversal_loss_today:
+    if today_losses >= 3 or today_pnl_pct <= -0.03 + 1e-9 or had_reversal_loss_today:
         hard_lock = "LOCKED_DAILY_CIRCUIT_BREAKER"
         g_warnings.append(
-            f"HARD LOCK: today has {today_losses} loss(es) and {today_pnl_pct:+.2%} PnL (daily limit: 2 losses or -3%); STOP TRADING TODAY"
+            f"HARD LOCK: today has {today_losses} loss(es) and {today_pnl_pct:+.2%} PnL (daily limit: 3 losses, reversal double-stop, or -3%); STOP TRADING TODAY"
         )
     elif week_pnl_pct <= -0.06 + 1e-9:
         hard_lock = "LOCKED_WEEKLY_CIRCUIT_BREAKER"
@@ -419,7 +419,7 @@ def calc_trade(
             "reversal_ratio_vs_prev": _round(ratio, 3),
             "allowed_risk_band": [_round(lo_allowed, 4), _round(hi_allowed, 4)],
             "within_0_8x_to_1_1x": reversal_bounds_pass,
-            "double_stop_rule": "若本笔反手单再次止损，立刻触发当日连亏 2 笔硬熔断并离屏停手",
+            "double_stop_rule": "若本笔反手单再次止损，立刻触发反手双损当日硬熔断并离屏停手",
         }
 
     # Tier & correlated exposure guardrails
@@ -1373,13 +1373,38 @@ def run_self_tests() -> None:
         assert (Path(tmp) / AUDIT_MD_NAME).is_file()
 
         # Test 7: Deterministic CSV state-machine guardrails inside calc_trade
-        # On 2026-12-18 there are already 2 losses -> HARD LOCKED & sizing suppressed!
+        # On 2026-12-18 there is a reversal stop-loss AND -3.3% daily PnL -> HARD LOCKED & sizing suppressed!
         r_lock = calc_trade(
             entry=100, stop=95, target=115, capital=10000, risk_pct=0.01, fee_bps=0,
             journal_dir=tmp, today_str="2026-12-18",
         )
         assert r_lock["gates"]["verdict"] == "LOCKED_DAILY_CIRCUIT_BREAKER"
         assert "sizing" not in r_lock
+
+        # Test 7b: Daily loss count limit is 3 normal losses (2 small normal losses still PASS, 3rd triggers LOCK)
+        with tempfile.TemporaryDirectory() as tmp_3loss:
+            for _i in range(2):
+                log_trade(
+                    symbol="BTCUSDT", direction="LONG", source="纯裸K无观点", strategy="趋势波段",
+                    risk_pct=0.005, planned_rr=2.5, realized_r=-1.0, disciplined=True,
+                    trade_date="2026-12-20", journal_dir=tmp_3loss, auto_audit=False,
+                )
+            r_2loss_ok = calc_trade(
+                entry=100, stop=95, target=115, capital=10000, risk_pct=0.005, fee_bps=0,
+                journal_dir=tmp_3loss, today_str="2026-12-20",
+            )
+            assert r_2loss_ok["gates"]["verdict"] == "PASS"
+            log_trade(
+                symbol="BTCUSDT", direction="LONG", source="纯裸K无观点", strategy="趋势波段",
+                risk_pct=0.005, planned_rr=2.5, realized_r=-1.0, disciplined=True,
+                trade_date="2026-12-20", journal_dir=tmp_3loss, auto_audit=False,
+            )
+            r_3loss_lock = calc_trade(
+                entry=100, stop=95, target=115, capital=10000, risk_pct=0.005, fee_bps=0,
+                journal_dir=tmp_3loss, today_str="2026-12-20",
+            )
+            assert r_3loss_lock["gates"]["verdict"] == "LOCKED_DAILY_CIRCUIT_BREAKER"
+            assert "sizing" not in r_3loss_lock
 
         # On 2026-12-19 (within 24h of 2026-12-18 loss) -> A+ blocked!
         r_a24 = calc_trade(

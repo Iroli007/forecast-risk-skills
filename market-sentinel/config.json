@@ -1,0 +1,63 @@
+{
+  "timezone_offset_hours": 8,
+  "spike_enabled": false,
+  "crypto_spike": [
+    {"symbol": "BTCUSDT", "label": "BTC", "pct_15m": 4.0, "pct_1h": 7.5},
+    {"symbol": "ETHUSDT", "label": "ETH", "pct_15m": 5.0, "pct_1h": 9.0},
+    {"symbol": "PAXGUSDT", "label": "黄金(PAXG)", "pct_15m": 1.8, "pct_1h": 4.0}
+  ],
+  "price_alerts": [
+    {
+      "id": "xau-3571-support",
+      "symbol": "PAXGUSDT",
+      "label": "黄金(XAU/PAXG)",
+      "op": "below",
+      "price": 3571.0,
+      "source": "binance",
+      "level": "active",
+      "note": "触及大结构支撑位 3571（PAXG 对标现货 XAU），去盯 4H 价格反应",
+      "enabled": true
+    }
+  ],
+  "tradfi_spike": [
+    {"symbol": "DX-Y.NYB", "label": "美元指数(DXY)", "pct_1d": 1.4},
+    {"symbol": "JPY=X", "label": "USD/JPY", "pct_1d": 1.8},
+    {"symbol": "SPY", "label": "标普500(SPY)", "pct_1d": 3.2},
+    {"symbol": "QQQ", "label": "纳指100(QQQ)", "pct_1d": 4.5},
+    {"symbol": "NVDA", "label": "NVDA", "pct_1d": 10.0},
+    {"symbol": "ANT", "label": "Anthropic(ANT)", "pct_1d": 15.0}
+  ],
+  "digest_crypto": [
+    {"symbol": "BTCUSDT", "label": "BTC", "annual_days": 365},
+    {"symbol": "ETHUSDT", "label": "ETH", "annual_days": 365},
+    {"symbol": "PAXGUSDT", "label": "黄金(PAXG)", "annual_days": 365}
+  ],
+  "digest_tradfi": [
+    {"symbol": "GC=F", "label": "COMEX黄金(GC=F)", "annual_days": 252},
+    {"symbol": "DX-Y.NYB", "label": "美元指数(DXY)", "annual_days": 252},
+    {"symbol": "JPY=X", "label": "USD/JPY", "annual_days": 252},
+    {"symbol": "SPY", "label": "SPY", "annual_days": 252},
+    {"symbol": "QQQ", "label": "QQQ", "annual_days": 252},
+    {"symbol": "NVDA", "label": "NVDA", "annual_days": 252}
+  ],
+  "cooldown_minutes": {
+    "crypto": 60,
+    "tradfi": 720
+  },
+  "tradfi_poll_interval_seconds": 600,
+  "low_vol_percentile": 25,
+  "low_vol_warn_streak_days": 5,
+  "rss": {
+    "url": "https://rss-public.bwe-ws.com/",
+    "max_items": 12,
+    "lookback_hours": 24,
+    "realtime_push_all": true,
+    "realtime_max_per_run": 5,
+    "priority_keywords": [
+      "美联储", "Fed", "FOMC", "CPI", "非农", "PCE", "降息", "加息",
+      "关税", "tariff", "特朗普", "Trump", "日本央行", "BOJ", "衰退",
+      "SEC", "ETF", "爆仓", "清算", "闪崩", "暂停提币", "被盗", "黑客",
+      "黄金", "战争", "制裁", "美元"
+    ]
+  }
+}
