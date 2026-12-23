@@ -4,10 +4,13 @@
 Zero external dependencies. Does NOT touch any bank or exchange API.
 Features:
   - Dynamic 0A boundary anchored to annual net savings (`--annual-savings` / `ANNUAL_NET_SAVINGS`, default 70,000);
-  - Stage 0A high-water-mark doubling detector (`>= 2x` triggers 50% net-profit one-way skim to Pool 2);
-  - Stage 0B / 1 / 2 wave-exhaustion trailing withdrawal (`-16%` pullback from Pool 1 wave peak -> skim back to target %)
-    + anti-blowup super-bull safety fuse (`45%->28%` in 0B, `35%->22%` in Stage 1, `25%->15%` in Stage 2);
-  - Dual graduation lock check against sibling `实盘流水.csv` (30+ disciplined +EV trades & zero recent violations);
+  - Stage 0A high-water-mark doubling detector (`>= 2x` triggers 50% net-profit one-way skim to Pool 2;
+    drawdown >= 20% in 0A does NOT withdraw — step down 1R to real balance 3%, NEVER top up);
+  - Stage 0B / 1 / 2 unified 20% Pool 1 baseline (internal short/long tilt: 10/10 -> 6/14 -> 3-4/16-17):
+    * Wave-exhaustion trailing withdrawal (`>= 20%` pullback from Pool 1 peak when share > 23% -> skim back to 20%);
+    * Super-bull anti-blowup safety fuse (`> 45%` -> trim to 28%);
+    * Slump `-20%` pull-out rule (when share <= 23% & drawdown >= 20% -> pull out to cool off, drop back 1-2 levels or restart at Level 1, NEVER top up in a slump);
+  - Dual-account graduation check against isolated `实盘流水-短线4H.csv` (100) & `实盘流水-长线趋势.csv` (30);
   - Built-in deterministic self-tests (`python3 ledger.py test`).
 """
 
@@ -33,7 +36,7 @@ DEFAULT_LEDGER_DIR = pathlib.Path(
     os.environ.get("FUTURES_JOURNAL_DIR", os.path.expanduser("~/ObsidianVault/04-期货实盘与归因账本"))
 )
 DEFAULT_ANNUAL_SAVINGS = float(os.environ.get("ANNUAL_NET_SAVINGS", "70000"))
-WAVE_EXHAUST_PULLBACK_PCT = 16.0
+WAVE_EXHAUST_PULLBACK_PCT = 20.0
 ASSET_CSV_NAME = "资产总账.csv"
 OVERVIEW_MD_NAME = "_资产总览.md"
 HEADERS = ["date", "pool1_trade", "pool2_safe", "net_flow_pool1", "net_flow_pool2", "note"]
@@ -72,46 +75,50 @@ def detect_stage(
     total: float,
     annual_savings: float = DEFAULT_ANNUAL_SAVINGS,
 ) -> dict:
-    """Return stage parameters dict for 0A / 0B / 1 / 2."""
+    """Return stage parameters dict for 0A / 0B / 1 / 2 (unified 20% Pool 1 for 0B/1/2)."""
     s_wan = f"{annual_savings / 10000:g}w"
     if total < annual_savings:
         return {
-            "name": f"0A · 种子验证期 (0→{s_wan})",
+            "name": f"0A · 种子试错与冲关期 (0→{s_wan})",
             "is_0a": True,
             "target_pct": 100.0,
             "active_min_pct": None,
             "fuse_pct": None,
             "fuse_trim_pct": None,
-            "rule": "不拆池；每相对基准高水位翻倍（+100%），单向抽 50% 净利润回池 2",
+            "internal_split": "短线4H 主力攒 100 单（1R=3%）+ 长线机会独立开单",
+            "rule": "不拆池；每翻倍单向抽 50% 净利润进池 2 并按提现后真实余额重算 1R；回撤 ≥20% 不用提现、直接按真实余额 3% 缩档，低谷期绝不充钱",
         }
     if total < 1_000_000:
         return {
             "name": f"0B · 防返贫加速期 ({s_wan}→100w)",
             "is_0a": False,
             "target_pct": 20.0,
-            "active_min_pct": 22.0,
+            "active_min_pct": 23.0,
             "fuse_pct": 45.0,
             "fuse_trim_pct": 28.0,
-            "rule": "基准 20%；主升浪不削峰，等池 1 从波段峰值回撤 ≥16%（且占比 >22%）一把提回 20%｜超 45% 触发防爆锁先压回 28%",
+            "internal_split": "短线 10% / 长线 10%",
+            "rule": "基准 20%（短10%/长10%）；主升浪不削峰，峰值回撤 ≥20% 且占比 >23% 提回 20%｜超 45% 先压回 28%｜低谷跌到 -20% 提出去散心并退回上一/上两级或第一级，低谷期绝对不充钱",
         }
     if total < 5_000_000:
         return {
             "name": "1 · 百万守成复利期 (100w→500w)",
             "is_0a": False,
-            "target_pct": 15.0,
-            "active_min_pct": 18.0,
-            "fuse_pct": 35.0,
-            "fuse_trim_pct": 22.0,
-            "rule": "基准 15%；主升浪不削峰，等池 1 从波段峰值回撤 ≥16%（且占比 >18%）一把提回 15%｜超 35% 触发防爆锁先压回 22%",
+            "target_pct": 20.0,
+            "active_min_pct": 23.0,
+            "fuse_pct": 45.0,
+            "fuse_trim_pct": 28.0,
+            "internal_split": "短线 6% / 长线 14%",
+            "rule": "基准 20%（短6%/长14%）；主升浪不削峰，峰值回撤 ≥20% 且占比 >23% 提回 20%｜超 45% 先压回 28%｜低谷跌到 -20% 提出去散心并退回上一/上两级或第一级，低谷期绝对不充钱",
         }
     return {
         "name": "2 · 生命周期自由期 (500w+)",
         "is_0a": False,
-        "target_pct": 10.0,
-        "active_min_pct": 13.0,
-        "fuse_pct": 25.0,
-        "fuse_trim_pct": 15.0,
-        "rule": "基准 10%；主升浪不削峰，等池 1 从波段峰值回撤 ≥16%（且占比 >13%）一把提回 10%｜超 25% 触发防爆锁先压回 15%",
+        "target_pct": 20.0,
+        "active_min_pct": 23.0,
+        "fuse_pct": 45.0,
+        "fuse_trim_pct": 28.0,
+        "internal_split": "短线 3%–4% / 长线 16%–17%",
+        "rule": "基准 20%（短3-4%/长16-17%）；主升浪不削峰，峰值回撤 ≥20% 且占比 >23% 提回 20%｜超 45% 先压回 28%｜低谷跌到 -20% 提出去散心并退回上一/上两级或第一级，低谷期绝对不充钱（接近 500w+ 建议复议是否下调 45% 防爆线）",
     }
 
 
@@ -152,19 +159,45 @@ def _compute_wave_peak_p1(rows: list[dict]) -> float:
 
 
 def _check_skill_graduation(ledger_dir: pathlib.Path, today: dt.date) -> dict:
-    journal_csv = ledger_dir / risk_engine.JOURNAL_CSV_NAME
-    if not journal_csv.is_file():
-        return {
-            "ready_for_tier1": False,
-            "best_count": 0,
-            "qualifying_strategies": [],
-        }
-    j_rows = risk_engine._load_journal_rows(str(ledger_dir))
-    t1 = risk_engine._evaluate_tier1_status(j_rows, today=today, strategy=None)
+    """Check graduation status across isolated Short-Term 4H (100) & Long-Term (30) ledgers (+ legacy CSV)."""
+    short_csv = ledger_dir / risk_engine.HORIZON_CSV_MAP["短线4H"]
+    long_csv = ledger_dir / risk_engine.HORIZON_CSV_MAP["长线趋势"]
+    legacy_csv = ledger_dir / risk_engine.JOURNAL_CSV_NAME
+
+    short_n = 0
+    long_n = 0
+    qualifying: list[str] = []
+    ready = False
+
+    if short_csv.is_file():
+        s_rows = risk_engine._load_journal_rows(str(ledger_dir), csv_name=short_csv.name)
+        t_s = risk_engine._evaluate_tier1_status(s_rows, today=today, strategy=None, horizon="短线4H")
+        short_n = t_s["best_single_strategy_disciplined_count"]
+        if t_s["ready_for_tier1"]:
+            ready = True
+            qualifying.extend(f"短线4H:{s}" for s in t_s["qualifying_strategies"])
+
+    if long_csv.is_file():
+        l_rows = risk_engine._load_journal_rows(str(ledger_dir), csv_name=long_csv.name)
+        t_l = risk_engine._evaluate_tier1_status(l_rows, today=today, strategy=None, horizon="长线趋势")
+        long_n = t_l["best_single_strategy_disciplined_count"]
+        if t_l["ready_for_tier1"]:
+            ready = True
+            qualifying.extend(f"长线:{s}" for s in t_l["qualifying_strategies"])
+
+    if legacy_csv.is_file() and not (short_csv.is_file() or long_csv.is_file()):
+        j_rows = risk_engine._load_journal_rows(str(ledger_dir), csv_name=legacy_csv.name)
+        t_leg = risk_engine._evaluate_tier1_status(j_rows, today=today, strategy=None, horizon=None)
+        long_n = max(long_n, t_leg["best_single_strategy_disciplined_count"])
+        if t_leg["ready_for_tier1"]:
+            ready = True
+            qualifying.extend(t_leg["qualifying_strategies"])
+
     return {
-        "ready_for_tier1": t1["ready_for_tier1"],
-        "best_count": t1["best_single_strategy_disciplined_count"],
-        "qualifying_strategies": t1["qualifying_strategies"],
+        "ready_for_tier1": ready,
+        "short_count": short_n,
+        "long_count": long_n,
+        "qualifying_strategies": qualifying,
     }
 
 
@@ -192,11 +225,11 @@ def compute_stats(
     grad = _check_skill_graduation(ledger_dir, today=today_d)
     if grad["ready_for_tier1"]:
         strats = "、".join(grad["qualifying_strategies"])
-        skill_lock = f"✅ 已解锁阶梯 1（证实 +EV 策略：{strats}）"
+        skill_lock = f"✅ 已解锁阶梯 1（证实 +EV：{strats}）"
     else:
         skill_lock = (
-            f"🔒 阶梯 0 能力锁未解（最高单策略守纪样本 `{grad['best_count']}/30`）："
-            "场内须继续死守阶梯 0（1% 常规风控、禁即时反手）直至拿到毕业证"
+            f"🔒 阶梯 0 能力锁未解（短线4H `{grad['short_count']}/100` ｜ 长线趋势 `{grad['long_count']}/30`）："
+            "禁即时反手，单笔风险 ≤3%，先攒满样本再升级"
         )
 
     anchor_hwm = _compute_0a_anchor_hwm(rows)
@@ -210,9 +243,15 @@ def compute_stats(
             if last["pool1"] >= target_2x - 1e-6:
                 net_gain = last["pool1"] - anchor_hwm
                 skim = net_gain * 0.50
+                remain = last["pool1"] - skim
                 action = (
                     f"⚠️ 触发 0A 翻倍里程碑（池 1 `{last['pool1']:,.0f}` ≥ 基准 `{anchor_hwm:,.0f}` 的 2 倍）！"
-                    f"建议单向提现 50% 净利润 **{skim:,.0f}** 元进池 2，并开交易所 72h 冷静期"
+                    f"单向提现 50% 净利润 **{skim:,.0f}** 元进池 2（场内剩 `{remain:,.0f}` 元 → 新 1R 按 3% 重算为 `{remain * 0.03:,.0f}`），并开交易所 72h 冷静期"
+                )
+            elif wave_dd_pct >= WAVE_EXHAUST_PULLBACK_PCT - 1e-6:
+                action = (
+                    f"⚠️ 0A 试错期回撤 `{wave_dd_pct:.1f}%` ≥ 20%（跌破 80% 线）：**不用提现，低谷期绝对不要充钱补血！**"
+                    f"休市 1–3 天复盘，1R 立刻按场内真实余额 `{last['pool1']:,.0f}` 的 3%（`{last['pool1'] * 0.03:,.0f}`）实时缩档"
                 )
             else:
                 gap_2x = target_2x - last["pool1"]
@@ -229,13 +268,18 @@ def compute_stats(
             withdraw = last["pool1"] - total * (fuse_trim_pct / 100.0)
             action = (
                 f"🔥 触发 {fuse_pct:.0f}% 疯牛防爆保险丝（池 1 占 `{p1_pct:.1f}%`）！"
-                f"建议先抽超额利润 **{withdraw:,.0f}** 元锁进池 2（压回 `{fuse_trim_pct:.0f}%` 继续吃主升浪，防高位坐过山车），并开 72h 冷静期"
+                f"先抽超额利润 **{withdraw:,.0f}** 元锁进池 2（压回 `{fuse_trim_pct:.0f}%` 继续吃主升浪），并开 72h 冷静期"
             )
         elif p1_pct > active_min_pct and wave_dd_pct >= WAVE_EXHAUST_PULLBACK_PCT - 1e-6:
             withdraw = last["pool1"] - total * (target_pct / 100.0)
             action = (
                 f"⚠️ 触发主升浪衰竭止盈（池 1 从波段峰值 `{wave_peak_p1:,.0f}` 回撤 `{wave_dd_pct:.1f}%` ≥ {WAVE_EXHAUST_PULLBACK_PCT:.0f}%，当前占 `{p1_pct:.1f}%`）！"
-                f"建议一把单向提现 **{withdraw:,.0f}** 元进池 2（压回 `{target_pct:.0f}%` 基准冬眠），并开 72h 冷静期"
+                f"一把单向提现 **{withdraw:,.0f}** 元进池 2（压回 `{target_pct:.0f}%` 基准冬眠，或直接全提散心），并开 72h 冷静期"
+            )
+        elif wave_dd_pct >= WAVE_EXHAUST_PULLBACK_PCT - 1e-6:
+            action = (
+                f"🛑 触发低谷 -20% 止血散心线（池 1 从峰值 `{wave_peak_p1:,.0f}` 回撤 `{wave_dd_pct:.1f}%` ≥ 20%，当前占 `{p1_pct:.1f}%`）！"
+                f"建议将池 1 资金全部提出去散心，冷静后退回上一个/上上一个 level（或最初第一级）重新打；**低谷期绝对不要充钱补血！**"
             )
         elif p1_pct > active_min_pct:
             trail_line = wave_peak_p1 * (1.0 - WAVE_EXHAUST_PULLBACK_PCT / 100.0)
@@ -245,11 +289,11 @@ def compute_stats(
             )
         else:
             action = (
-                f"安全巡航（池 1 占 `{p1_pct:.1f}%` ≤ `{active_min_pct:.0f}%` 止盈启动线；当前波段峰值 `{wave_peak_p1:,.0f}` 元）"
+                f"安全巡航（池 1 占 `{p1_pct:.1f}%` ≤ `{active_min_pct:.0f}%` 止盈启动线；内部建议 `{stg['internal_split']}`；当前波段峰值 `{wave_peak_p1:,.0f}` 元）"
             )
 
         if not grad["ready_for_tier1"]:
-            action += " ｜ ⚠️ 注意：总资产虽跨过 0A 门槛，但未满 30 笔守纪 +EV 前场内严禁放大单笔风险比例"
+            action += " ｜ ⚠️ 注意：总资产虽跨过 0A 门槛，但未满毕业样本（短线100/长线30）前严禁解锁反手或放大单笔风险"
 
     return {
         "count": len(rows),
@@ -289,9 +333,10 @@ def write_overview(
 >   ```
 
 ## 物理锁提醒（每月/每次提现顺手核对）
+- [ ] **低谷期绝对不要充钱补血**（低谷期心气不好，判断不对易上头、判断对了没自信）；0A 回撤 ≥20% 直接按余额 3% 缩档不提现，0B/1/2 回撤 ≥20% 全部提出去散心并退回上一/上两级或第一级
 - [ ] 池 2 利润放入 **国债 / 短债 / 实物黄金 / 7–30 天封闭理财** 或无快捷支付的独立卡，拉高补血摩擦力
 - [ ] 触发波段衰竭大额提现或防爆抽成后，去币安 / OKX 合约设置开启 **72h 官方冷静期（Cooling-off Period）**
-- [ ] 阶梯 0 尽量保持 **单品种持仓**（避免同向高相关叠加风险）
+- [ ] 短线与长线各自独立账本，同向高相关合并敞口 `≤ 4%`
 
 ## 历史快照（最新 24 条）
 
@@ -321,9 +366,10 @@ def write_overview(
 > - **累计估算交易盈亏（剔除池 1 净转入转出）**：`{st['est_trade_pnl']:+,.0f}` 元 ｜ **累计主业注入池 2**：`{st['total_ext_savings']:+,.0f}` 元
 
 ## 物理锁提醒
+- [ ] **低谷期绝对不要充钱补血**（0A 回撤 ≥20% 缩档不提现；0B/1/2 回撤 ≥20% 提出去散心并退回上一/上两级或第一级）
 - [ ] 池 2 资金放 **国债 / 短债 / 实物黄金 / 7–30 天封闭理财**（防盘中冲动回流补血）
 - [ ] 触发提现后去币安 / OKX 合约设置开启 **72h 官方冷静期**
-- [ ] 阶梯 0 尽量保持 **单品种持仓**（避免同向高相关叠加）
+- [ ] 短线与长线分账执行，同向高相关合并敞口 `≤ 4%`
 
 ## 历史快照（最新 24 条）
 
@@ -340,11 +386,17 @@ def run_self_tests() -> None:
         d = pathlib.Path(tmp)
         csv_p = ensure_csv(d)
 
-        # 1) Stage 0A pre-doubling & 2x doubling skim detection + post-skim baseline reset
+        # 1) Stage 0A pre-doubling, >=20% slump (NO withdrawal), & 2x doubling skim + post-skim baseline reset
         with csv_p.open("a", encoding="utf-8", newline="") as f:
             w = csv.writer(f)
             w.writerow(["2026-01-01", 20000, 0, 0, 0, "初始种子"])
-            w.writerow(["2026-02-01", 32000, 0, 0, 0, "蓄力中"])
+            w.writerow(["2026-01-15", 15800, 0, 0, 0, "试错回撤21%"])
+        st0_dd = compute_stats(load_rows(d), ledger_dir=d, annual_savings=70000)
+        assert "0A 试错期回撤" in st0_dd["action"]
+        assert "不用提现" in st0_dd["action"]
+
+        with csv_p.open("a", encoding="utf-8", newline="") as f:
+            csv.writer(f).writerow(["2026-02-01", 32000, 0, 0, 0, "蓄力中"])
         st1 = compute_stats(load_rows(d), ledger_dir=d, annual_savings=70000)
         assert "0A" in st1["stage"]
         assert "还差约 8,000 元" in st1["action"]
@@ -361,19 +413,24 @@ def run_self_tests() -> None:
         assert math.isclose(st3["anchor_hwm_0a"], 32000.0, rel_tol=1e-6)
         assert "64,000" in st3["action"]
 
-        # 2) Stage 0B bull wave riding: Pool 1 = 35,000, Pool 2 = 80,000 (30.4% > 22%, fresh peak) -> NO premature cap skim!
+        # 2) Stage 0B bull wave riding: Pool 1 = 35,000, Pool 2 = 80,000 (30.4% > 23%, fresh peak) -> NO premature cap skim!
         with csv_p.open("a", encoding="utf-8", newline="") as f:
             csv.writer(f).writerow(["2026-04-01", 35000, 80000, 0, 68000, "主升浪推进"])
         st4 = compute_stats(load_rows(d), ledger_dir=d, annual_savings=70000, today=dt.date(2026, 4, 1))
         assert "0B" in st4["stage"]
         assert "主升浪奔跑中（暂不削峰提现" in st4["action"]
-        assert "未满 30 笔守纪 +EV" in st4["action"]
+        assert "未满毕业样本" in st4["action"]
 
-        # 3) Wave exhaustion pullback: Pool 1 climbs to 50,000 (38.5%), then pulls back -20% to 40,000 (>=16% off peak) -> SKIM to 20%!
+        # 3) Wave exhaustion pullback: -18% does NOT trigger yet (<20%); -20% triggers skim to 20%!
         with csv_p.open("a", encoding="utf-8", newline="") as f:
             w = csv.writer(f)
             w.writerow(["2026-05-01", 50000, 80000, 0, 0, "波段冲顶"])
-            w.writerow(["2026-05-20", 40000, 80000, 0, 0, "进攻衰竭回撤20%"])
+            w.writerow(["2026-05-10", 41000, 80000, 0, 0, "正常回撤18%不触发"])
+        st_18 = compute_stats(load_rows(d), ledger_dir=d, annual_savings=70000, today=dt.date(2026, 5, 10))
+        assert "主升浪奔跑中" in st_18["action"]
+
+        with csv_p.open("a", encoding="utf-8", newline="") as f:
+            csv.writer(f).writerow(["2026-05-20", 40000, 80000, 0, 0, "进攻衰竭回撤20%"])
         st_exh = compute_stats(load_rows(d), ledger_dir=d, annual_savings=70000, today=dt.date(2026, 5, 20))
         # Total = 120,000 -> 20% target = 24,000 -> withdraw 40,000 - 24,000 = 16,000
         assert "触发主升浪衰竭止盈" in st_exh["action"]
@@ -386,26 +443,40 @@ def run_self_tests() -> None:
         assert math.isclose(st_reset["wave_peak_p1"], 24000.0, rel_tol=1e-6)
         assert "安全巡航" in st_reset["action"]
 
-        # 4) Super-bull 45% anti-blowup safety fuse: Pool 1 rockets to 96,000 vs Pool 2 96,000 (50% > 45% fuse) -> trim to 28%!
+        # 3b) Slump -20% when share <= 23%: Pool 1 drops from 24,000 to 19,000 (-20.8%) -> trigger pull-out & no-top-up!
         with csv_p.open("a", encoding="utf-8", newline="") as f:
-            csv.writer(f).writerow(["2026-08-01", 96000, 96000, 0, 0, "疯牛翻4倍撞45%保险丝"])
+            csv.writer(f).writerow(["2026-06-01", 19000, 96000, 0, 0, "低谷回撤超20%"])
+        st_slump = compute_stats(load_rows(d), ledger_dir=d, annual_savings=70000, today=dt.date(2026, 6, 1))
+        assert "触发低谷 -20% 止血散心线" in st_slump["action"]
+        assert "低谷期绝对不要充钱补血" in st_slump["action"]
+
+        # 4) Super-bull 45% anti-blowup safety fuse (unified across 0B/1/2): Pool 1 rockets to 96,000 vs Pool 2 96,000 (50% > 45%) -> trim to 28%!
+        with csv_p.open("a", encoding="utf-8", newline="") as f:
+            csv.writer(f).writerow(["2026-08-01", 96000, 96000, 0, 0, "疯牛撞45%保险丝"])
         st_fuse = compute_stats(load_rows(d), ledger_dir=d, annual_savings=70000, today=dt.date(2026, 8, 1))
         # Total = 192,000 -> 28% trim = 53,760 -> withdraw = 96,000 - 53,760 = 42,240
         assert "疯牛防爆保险丝" in st_fuse["action"]
         assert "42,240" in st_fuse["action"]
 
-        # 5) Once 30 disciplined +EV trades are logged -> dual lock unlocks Tier-1!
+        # Verify Stage 1 & Stage 2 also share unified 20% / 23% / 45%->28%
+        stg1 = detect_stage(2_000_000)
+        stg2 = detect_stage(6_000_000)
+        assert stg1["target_pct"] == 20.0 and stg1["fuse_pct"] == 45.0 and stg1["fuse_trim_pct"] == 28.0
+        assert stg2["target_pct"] == 20.0 and stg2["fuse_pct"] == 45.0 and stg2["fuse_trim_pct"] == 28.0
+
+        # 5) Once 30 disciplined +EV Long-Term trades are logged -> dual lock unlocks Tier-1!
         for i in range(30):
             risk_engine.log_trade(
                 symbol="BTCUSDT",
                 direction="LONG",
+                horizon="长线趋势",
                 source="有宏观/预案支撑",
                 strategy="趋势波段",
-                risk_pct=0.01,
+                risk_pct=0.02,
                 planned_rr=2.5,
                 realized_r=1.5 if i % 2 == 0 else -1.0,
                 disciplined=True,
-                trade_date="2026-07-20",
+                trade_date="2026-07-20T10:00",
                 journal_dir=str(d),
                 auto_audit=False,
             )
@@ -415,7 +486,7 @@ def run_self_tests() -> None:
         write_overview(load_rows(d), st5, ledger_dir=d)
         assert (d / OVERVIEW_MD_NAME).is_file()
 
-    print(json.dumps({"self_test": "PASSED", "tests_run": 9}, ensure_ascii=False))
+    print(json.dumps({"self_test": "PASSED", "tests_run": 14}, ensure_ascii=False))
 
 
 def main() -> int:
