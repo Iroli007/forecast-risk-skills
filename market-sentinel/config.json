@@ -13,9 +13,9 @@
       "label": "黄金(XAU/PAXG)",
       "op": "below",
       "price": 3571.0,
-      "source": "fapi",
+      "source": "auto",
       "level": "active",
-      "note": "触及大结构支撑位 3571（币安 PAXGUSDT 合约对标现货 XAU），去盯 4H 价格反应",
+      "note": "触及大结构支撑位 3571（优先币安 PAXGUSDT 合约，US VPS 自动回退 Vision/GC=F），去盯 4H 价格反应",
       "enabled": true
     }
   ],

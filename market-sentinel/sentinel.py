@@ -43,8 +43,14 @@ ENV_PATH = BASE_DIR / ".env"
 LEGACY_STATE_PATH = BASE_DIR / "state.json"
 
 BINANCE_FAPI = os.environ.get("BINANCE_FAPI_BASE", "https://fapi.binance.com").rstrip("/")
+# Non-geo-blocked Binance public mirror used ONLY as fallback for verified active crypto/gold
+# when fapi returns HTTP 451 (e.g. US VPS). Never used for stock perps like ANTUSDT / NVDAUSDT.
+BINANCE_VISION_FALLBACK = "https://data-api.binance.vision"
+VISION_SAFE_SYMBOLS = frozenset(
+    {"BTCUSDT", "ETHUSDT", "PAXGUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "DOGEUSDT"}
+)
 YAHOO_CHART = "https://query1.finance.yahoo.com/v8/finance/chart"
-USER_AGENT = "Mozilla/5.0 (compatible; MarketSentinel/1.1)"
+USER_AGENT = "Mozilla/5.0 (compatible; MarketSentinel/1.2)"
 
 FAPI_TO_YAHOO_MAP = {
     "BTCUSDT": "BTC-USD",
@@ -256,6 +262,94 @@ def fetch_fapi_klines(
     return out
 
 
+def fetch_vision_klines_safe(
+    symbol: str,
+    interval: str,
+    limit: int,
+    start_ms: int | None = None,
+    end_ms: int | None = None,
+    max_stale_hours: float = 72.0,
+) -> list[dict]:
+    """Geo-block fallback via data-api.binance.vision strictly for VISION_SAFE_SYMBOLS."""
+    if symbol not in VISION_SAFE_SYMBOLS:
+        raise ValueError(f"{symbol} not allowed on vision fallback (prevents stale/delisted ticker collision)")
+    params = f"symbol={urllib.parse.quote(symbol)}&interval={interval}&limit={limit}"
+    if start_ms is not None:
+        params += f"&startTime={start_ms}"
+    if end_ms is not None:
+        params += f"&endTime={end_ms}"
+    url = f"{BINANCE_VISION_FALLBACK}/api/v3/klines?{params}"
+    rows = http_get_json(url)
+    if not isinstance(rows, list) or not rows:
+        raise ValueError(f"empty vision klines for {symbol}")
+    out = []
+    for r in rows:
+        out.append(
+            {
+                "open_time": int(r[0]),
+                "ts": int(r[0]) // 1000,
+                "open": float(r[1]),
+                "high": float(r[2]),
+                "low": float(r[3]),
+                "close": float(r[4]),
+                "close_time": int(r[6]),
+            }
+        )
+    age_ms = time.time() * 1000.0 - out[-1]["close_time"]
+    if max_stale_hours > 0 and age_ms > max_stale_hours * 3600.0 * 1000.0:
+        raise ValueError(
+            f"stale vision klines for {symbol} (last candle closed {age_ms / 3600000.0:.1f}h ago)"
+        )
+    return out
+
+
+def fetch_fapi_or_vision_klines(
+    symbol: str,
+    interval: str,
+    limit: int,
+    start_ms: int | None = None,
+    end_ms: int | None = None,
+    max_stale_hours: float = 72.0,
+) -> tuple[list[dict], str]:
+    """Try Binance Futures fapi first; on failure (e.g. HTTP 451 on US VPS), fall back to safe Vision mirror."""
+    try:
+        if start_ms is None and end_ms is None:
+            return fetch_fapi_klines(symbol, interval, limit, max_stale_hours=max_stale_hours), "fapi"
+        params = f"symbol={urllib.parse.quote(symbol)}&interval={interval}&limit={limit}"
+        if start_ms is not None:
+            params += f"&startTime={start_ms}"
+        if end_ms is not None:
+            params += f"&endTime={end_ms}"
+        rows = http_get_json(f"{BINANCE_FAPI}/fapi/v1/klines?{params}")
+        if not isinstance(rows, list) or not rows:
+            raise ValueError(f"empty fapi klines for {symbol}")
+        out = [
+            {
+                "open_time": int(r[0]),
+                "ts": int(r[0]) // 1000,
+                "open": float(r[1]),
+                "high": float(r[2]),
+                "low": float(r[3]),
+                "close": float(r[4]),
+                "close_time": int(r[6]),
+            }
+            for r in rows
+        ]
+        return out, "fapi"
+    except Exception:
+        return (
+            fetch_vision_klines_safe(
+                symbol,
+                interval,
+                limit,
+                start_ms=start_ms,
+                end_ms=end_ms,
+                max_stale_hours=max_stale_hours,
+            ),
+            "vision",
+        )
+
+
 def fetch_yahoo_candles(symbol: str, rng: str = "1y", interval: str = "1d") -> tuple[list[dict], dict]:
     enc = urllib.parse.quote(symbol, safe="")
     url = f"{YAHOO_CHART}/{enc}?interval={interval}&range={rng}"
@@ -295,7 +389,7 @@ def fetch_daily_closed_with_fallback(
     item: dict,
     min_closed_candles: int = 90,
 ) -> tuple[list[dict], int, str, str]:
-    """Fetch closed 1d candles: try Binance Futures fapi first; fall back to Yahoo if missing or < min_closed_candles.
+    """Fetch closed 1d candles: fapi FIRST -> safe Vision mirror (active crypto/gold only) -> Yahoo Finance.
 
     Returns (closed_candles, effective_annual_days, resolved_source, resolved_symbol).
     """
@@ -315,6 +409,18 @@ def fetch_daily_closed_with_fallback(
             )
         except Exception as e:
             fapi_err = e
+
+        # If fapi is geo-blocked (HTTP 451 on US VPS), allow Vision ONLY for verified active crypto/gold
+        if fapi_sym in VISION_SAFE_SYMBOLS:
+            try:
+                kl = fetch_vision_klines_safe(fapi_sym, "1d", 220)
+                if len(kl) >= 2:
+                    kl = kl[:-1]
+                if len(kl) >= min_closed_candles:
+                    fapi_ann = int(item.get("fapi_annual_days", 365))
+                    return kl, fapi_ann, "vision", fapi_sym
+            except Exception:
+                pass
 
     if yahoo_sym:
         kl, _ = fetch_yahoo_candles(yahoo_sym, rng="1y", interval="1d")
@@ -359,7 +465,7 @@ def cmd_spike(cfg: dict, dry_run: bool) -> int:
         th15 = float(item.get("pct_15m", 4.0))
         th1h = float(item.get("pct_1h", 6.0))
         try:
-            kl = fetch_fapi_klines(sym, "15m", 5)
+            kl, _src = fetch_fapi_or_vision_klines(sym, "15m", 5)
             if len(kl) < 5:
                 continue
             cur = kl[-1]
@@ -476,10 +582,10 @@ def cmd_spike(cfg: dict, dry_run: bool) -> int:
             used_sym = raw_sym
             if fapi_sym:
                 try:
-                    kl = fetch_fapi_klines(fapi_sym, "1m", 2)
+                    kl, src_used = fetch_fapi_or_vision_klines(fapi_sym, "1m", 2)
                     if kl:
                         price = kl[-1]["close"]
-                        used_sym = fapi_sym
+                        used_sym = fapi_sym if src_used == "fapi" else f"{fapi_sym}({src_used})"
                 except Exception:
                     if not yahoo_sym:
                         raise
@@ -963,11 +1069,12 @@ def cmd_digest(cfg: dict, dry_run: bool) -> int:
             continue
         label = item.get("label", sym)
         try:
-            url = f"{BINANCE_FAPI}/fapi/v1/klines?symbol={urllib.parse.quote(sym)}&interval=1h&startTime={y_start}&endTime={y_end}&limit=24"
-            rows = http_get_json(url)
-            if len(rows) == 24:
-                reds = sum(1 for r in rows if float(r[4]) < float(r[1]))
-                o0, c_end = float(rows[0][1]), float(rows[-1][4])
+            kl, _src = fetch_fapi_or_vision_klines(
+                sym, "1h", 24, start_ms=y_start, end_ms=y_end, max_stale_hours=72.0
+            )
+            if len(kl) == 24:
+                reds = sum(1 for r in kl if r["close"] < r["open"])
+                o0, c_end = kl[0]["open"], kl[-1]["close"]
                 ret = (c_end - o0) / o0 * 100.0
                 if reds >= 17 and ret <= -5.0:
                     exhaust_alerts.append(f"{label} {reds}/24阴 ({ret:+.1f}%)")
