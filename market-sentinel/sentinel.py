@@ -49,8 +49,9 @@ BINANCE_VISION_FALLBACK = "https://data-api.binance.vision"
 VISION_SAFE_SYMBOLS = frozenset(
     {"BTCUSDT", "ETHUSDT", "PAXGUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "DOGEUSDT"}
 )
+SWISSQUOTE_XAUUSD_URL = "https://forex-data-feed.swissquote.com/public-quotes/bboquotes/instrument/XAU/USD"
 YAHOO_CHART = "https://query1.finance.yahoo.com/v8/finance/chart"
-USER_AGENT = "Mozilla/5.0 (compatible; MarketSentinel/1.2)"
+USER_AGENT = "Mozilla/5.0 (compatible; MarketSentinel/1.3)"
 
 FAPI_TO_YAHOO_MAP = {
     "BTCUSDT": "BTC-USD",
@@ -131,6 +132,8 @@ def resolve_symbol_pair(item: dict) -> tuple[str | None, str | None]:
     source = str(item.get("source") or "auto").strip().lower()
     if source == "yahoo":
         return None, str(item.get("yahoo_symbol") or raw)
+    if source == "xauusd_cfd":
+        return None, str(item.get("yahoo_symbol") or "GC=F")
 
     fapi_sym = item.get("fapi_symbol")
     if not fapi_sym:
@@ -348,6 +351,26 @@ def fetch_fapi_or_vision_klines(
             ),
             "vision",
         )
+
+
+def fetch_swissquote_xauusd() -> float:
+    """Fetch institutional FX/CFD spot XAU/USD live mid price from Swissquote public BBO feed."""
+    data = http_get_json(SWISSQUOTE_XAUUSD_URL, timeout=10)
+    if not isinstance(data, list) or not data:
+        raise ValueError("empty swissquote XAU/USD quote")
+    profiles = (data[0] or {}).get("spreadProfilePrices") or []
+    if not profiles:
+        raise ValueError("no spreadProfilePrices in swissquote response")
+    chosen = profiles[0]
+    for pr in profiles:
+        if str(pr.get("spreadProfile", "")).lower() in ("prime", "elite", "standard"):
+            chosen = pr
+            break
+    bid = float(chosen["bid"])
+    ask = float(chosen["ask"])
+    if bid <= 0 or ask <= 0:
+        raise ValueError("invalid swissquote bid/ask")
+    return (bid + ask) / 2.0
 
 
 def fetch_yahoo_candles(symbol: str, rng: str = "1y", interval: str = "1d") -> tuple[list[dict], dict]:
@@ -580,7 +603,11 @@ def cmd_spike(cfg: dict, dry_run: bool) -> int:
         try:
             price = None
             used_sym = raw_sym
-            if fapi_sym:
+            pa_src = str(pa.get("source") or "auto").strip().lower()
+            if pa_src == "xauusd_cfd":
+                price = fetch_swissquote_xauusd()
+                used_sym = "XAUUSD"
+            elif fapi_sym:
                 try:
                     kl, src_used = fetch_fapi_or_vision_klines(fapi_sym, "1m", 2)
                     if kl:
@@ -929,22 +956,70 @@ def cmd_digest(cfg: dict, dry_run: bool) -> int:
     for item in all_digest_items:
         raw_sym = item["symbol"]
         label = item.get("label", raw_sym)
+        item_src = str(item.get("source") or "auto").strip().lower()
         try:
             kl, eff_ann, src_used, resolved_sym = fetch_daily_closed_with_fallback(
                 item, min_closed_candles=90
             )
+            # Determine live current price for display (XAUUSD uses Swissquote FX/CFD spot mid)
+            live_price = None
+            if item_src == "xauusd_cfd":
+                try:
+                    live_price = fetch_swissquote_xauusd()
+                except Exception:
+                    live_price = None
+            elif src_used in ("fapi", "vision"):
+                try:
+                    kl1, _ = fetch_fapi_or_vision_klines(resolved_sym, "1m", 2)
+                    if kl1:
+                        live_price = kl1[-1]["close"]
+                except Exception:
+                    live_price = None
+            else:
+                try:
+                    _c, meta = fetch_yahoo_candles(resolved_sym, rng="2d", interval="1d")
+                    live_price = float(meta.get("regularMarketPrice") or kl[-1]["close"])
+                except Exception:
+                    live_price = None
+
             m = compute_vol_metrics(kl, eff_ann, low_pct)
             if m:
+                if live_price is not None and live_price > 0:
+                    m["price"] = live_price
                 m["label"] = label
-                m["symbol"] = resolved_sym
-                m["source"] = src_used
+                m["symbol"] = "XAUUSD" if item_src == "xauusd_cfd" else resolved_sym
+                m["source"] = "cfd" if item_src == "xauusd_cfd" else src_used
+                m["is_new_listing"] = False
                 vol_rows.append(m)
+            elif len(kl) >= 2:
+                # Newly listed ticker (<90 daily candles, e.g. ANT): still display live price & daily change
+                prev_close = kl[-2]["close"]
+                disp_price = live_price if (live_price is not None and live_price > 0) else kl[-1]["close"]
+                chg_1d = (disp_price - prev_close) / prev_close * 100.0 if prev_close > 0 else 0.0
+                vol_rows.append(
+                    {
+                        "label": label,
+                        "symbol": resolved_sym,
+                        "source": "cfd" if item_src == "xauusd_cfd" else src_used,
+                        "price": disp_price,
+                        "chg_1d": chg_1d,
+                        "rv14": None,
+                        "rv14_pct": None,
+                        "atr14_pct": None,
+                        "low_streak": 0,
+                        "lookback_days": len(kl),
+                        "is_new_listing": True,
+                    }
+                )
         except Exception as e:
             errors.append(f"{raw_sym}: {e}")
 
     # Status labeling
     low_vol_alerts = []
     for m in vol_rows:
+        if m.get("is_new_listing"):
+            m["status"] = "🆕 新上市（不满90日暂无分位）"
+            continue
         p = m["rv14_pct"]
         st = m["low_streak"]
         if p <= low_pct and st >= warn_streak:
@@ -984,9 +1059,14 @@ def cmd_digest(cfg: dict, dry_run: bool) -> int:
         lines.append("")
     lines.append("【一、波动率环境监控（14日实现波动率 RV14 / 近半年分位 / ATR14%）】")
     for m in vol_rows:
-        lines.append(
-            f"- {m['label']} [{m['source']}]: 现价 {fmt_price(m['price'])} ({m['chg_1d']:+.2f}%) | RV14={m['rv14']:.1f}% (P{m['rv14_pct']:.0f}) | ATR14={m['atr14_pct']:.2f}% | {m['status']}"
-        )
+        if m.get("is_new_listing"):
+            lines.append(
+                f"- {m['label']}: 现价 {fmt_price(m['price'])} ({m['chg_1d']:+.2f}%) | RV14=新股暂无分位 | {m['status']}"
+            )
+        else:
+            lines.append(
+                f"- {m['label']}: 现价 {fmt_price(m['price'])} ({m['chg_1d']:+.2f}%) | RV14={m['rv14']:.1f}% (P{m['rv14_pct']:.0f}) | ATR14={m['atr14_pct']:.2f}% | {m['status']}"
+            )
     lines.append("")
     lines.append(f"【二、方程式新闻 BWEnews 近24h（共 {len(rss_items)} 条）】")
     if not rss_items:
@@ -1005,12 +1085,18 @@ def cmd_digest(cfg: dict, dry_run: bool) -> int:
     # HTML body
     tr_html = []
     for m in vol_rows:
+        if m.get("is_new_listing"):
+            rv_cell = "新股"
+            atr_cell = "-"
+        else:
+            rv_cell = f"{m['rv14']:.1f}% (P{m['rv14_pct']:.0f})"
+            atr_cell = f"{m['atr14_pct']:.2f}%"
         tr_html.append(
             f"<tr>"
-            f"<td style='padding:6px 10px;border-bottom:1px solid #eee;'><b>{html.escape(m['label'])}</b> <span style='color:#999;font-size:11px;'>({html.escape(m['source'])})</span></td>"
+            f"<td style='padding:6px 10px;border-bottom:1px solid #eee;'><b>{html.escape(m['label'])}</b></td>"
             f"<td style='padding:6px 10px;border-bottom:1px solid #eee;text-align:right;'>{fmt_price(m['price'])} ({m['chg_1d']:+.2f}%)</td>"
-            f"<td style='padding:6px 10px;border-bottom:1px solid #eee;text-align:right;'>{m['rv14']:.1f}% (P{m['rv14_pct']:.0f})</td>"
-            f"<td style='padding:6px 10px;border-bottom:1px solid #eee;text-align:right;'>{m['atr14_pct']:.2f}%</td>"
+            f"<td style='padding:6px 10px;border-bottom:1px solid #eee;text-align:right;'>{rv_cell}</td>"
+            f"<td style='padding:6px 10px;border-bottom:1px solid #eee;text-align:right;'>{atr_cell}</td>"
             f"<td style='padding:6px 10px;border-bottom:1px solid #eee;'>{html.escape(m['status'])}</td>"
             f"</tr>"
         )
@@ -1085,14 +1171,20 @@ def cmd_digest(cfg: dict, dry_run: bool) -> int:
 
     # Compact, lock-screen-friendly volatility summary pushed silently via Bark
     short_names = {
-        "黄金(PAXG)": "PAXG",
-        "COMEX黄金(GC=F)": "GC=F",
+        "XAUUSD": "XAUUSD",
         "美元指数(DXY)": "DXY",
         "USD/JPY": "USDJPY",
+        "纳指QQQ": "纳指QQQ",
         "Anthropic(ANT)": "ANT",
     }
     bark_vol_lines = []
     for m in vol_rows:
+        name = short_names.get(m["label"], m["label"])
+        if m.get("is_new_listing"):
+            bark_vol_lines.append(
+                f"🆕 {name:<6} {fmt_price(m['price'])} ({m['chg_1d']:+.1f}%) · 新股"
+            )
+            continue
         p = m["rv14_pct"]
         st = m["low_streak"]
         if p <= low_pct and st >= warn_streak:
@@ -1103,7 +1195,6 @@ def cmd_digest(cfg: dict, dry_run: bool) -> int:
             icon, extra = "🔴", ""
         else:
             icon, extra = "🟢", ""
-        name = short_names.get(m["label"], m["label"])
         bark_vol_lines.append(
             f"{icon} {name:<6} {fmt_price(m['price'])} ({m['chg_1d']:+.1f}%) · P{p:.0f}{extra}"
         )
