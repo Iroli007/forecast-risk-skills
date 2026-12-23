@@ -2,9 +2,12 @@
 
 纯 Python 标准库实现，零 `pip install`，用 `cron` 定时运行（空闲内存 0 MB），**只需填一个 `BARK_KEY` 就能跑通**（无需 QQ 邮箱授权码、无需短信验证）。
 
-> **数据源路由策略（币安合约优先 → 雅虎自动回退）**：
-> - 所有行情默认优先拉取 **币安 U 本位永续合约（`fapi.binance.com/fapi/v1/klines`）**（含 `BTCUSDT` / `ETHUSDT` / `PAXGUSDT` 及美股永续 `SPYUSDT` / `QQQUSDT` / `NVDAUSDT` / `ANTUSDT`，带 72h 新鲜度校验拒绝下架僵尸币）；
-> - 当币安合约不存在该标的（如 `DXY`、`USD/JPY`）或新上线合约日 K 历史不足 90 根（如刚上线的 `ANTUSDT` 算半年波动率分位 / 回测时），**自动无缝回退至 Yahoo Finance 正股/指数数据**，并自动按对应交易日口径（永续 `365` 天 / 正股 `252` 天）年化。
+> **数据源四层自动降级路由**：
+> - **加密 (`BTC` / `ETH`)**：币安 U 本位合约 `fapi` → **OKX 永续合约 `SWAP`** → 币安现货镜像 `data-api.binance.vision`（仅白名单活跃币）→ Yahoo Finance；
+> - **美股/股指永续 (`纳指QQQ` / `NVDA` / `ANT`)**：币安合约 `fapi` → **OKX 永续合约 `SWAP`** → *(跳过现货镜像，防撞已下架老币)* → Yahoo Finance；
+> - **黄金 (`XAUUSD`)**：现价与 `price_alerts` 直取 **Swissquote 外汇/CFD 实时中间价**（波动率历史日 K 走 `GC=F`）；
+> - **外汇/美元指数 (`DXY` / `USD/JPY`)**：Yahoo Finance。
+> - 若 VPS 位于美国导致 `fapi` 返回 `451`，自动无感降级至 OKX 真永续合约与免封锁数据源，换到非美机房后自动切回币安合约优先。
 
 ## 1. 三个定时任务（状态文件按子命令独立隔离，零并发冲突）
 - **`news`（每 2 分钟，`state_news.json`）**：实时抓取 **方程式新闻（BWEnews）** 公开 RSS，默认仅推送命中重点关键词的快讯（标题带 `重点 · 关键词`，点击直达原文，**绝不触发强响铃**，守护大周期专注力）。

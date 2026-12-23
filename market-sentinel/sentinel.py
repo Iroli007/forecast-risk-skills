@@ -50,8 +50,25 @@ VISION_SAFE_SYMBOLS = frozenset(
     {"BTCUSDT", "ETHUSDT", "PAXGUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "DOGEUSDT"}
 )
 SWISSQUOTE_XAUUSD_URL = "https://forex-data-feed.swissquote.com/public-quotes/bboquotes/instrument/XAU/USD"
+OKX_API_BASE = os.environ.get("OKX_API_BASE", "https://www.okx.com").rstrip("/")
+OKX_BAR_MAP = {
+    "1m": "1m",
+    "5m": "5m",
+    "15m": "15m",
+    "1h": "1H",
+    "4h": "4H",
+    "1d": "1Dutc",
+}
+OKX_BAR_MS = {
+    "1m": 60_000,
+    "5m": 300_000,
+    "15m": 900_000,
+    "1h": 3_600_000,
+    "4h": 14_400_000,
+    "1d": 86_400_000,
+}
 YAHOO_CHART = "https://query1.finance.yahoo.com/v8/finance/chart"
-USER_AGENT = "Mozilla/5.0 (compatible; MarketSentinel/1.3)"
+USER_AGENT = "Mozilla/5.0 (compatible; MarketSentinel/1.4)"
 
 FAPI_TO_YAHOO_MAP = {
     "BTCUSDT": "BTC-USD",
@@ -306,6 +323,77 @@ def fetch_vision_klines_safe(
     return out
 
 
+def _to_okx_swap_inst(symbol: str) -> str | None:
+    """Convert 'BTCUSDT' / 'QQQUSDT' / 'NVDAUSDT' / 'XAUUSDT' -> 'BTC-USDT-SWAP'."""
+    s = symbol.strip().upper()
+    if s.endswith("-USDT-SWAP"):
+        return s
+    if s.endswith("USDT") and len(s) > 4:
+        return f"{s[:-4]}-USDT-SWAP"
+    return None
+
+
+def fetch_okx_swap_klines(
+    symbol: str,
+    interval: str,
+    limit: int = 100,
+    start_ms: int | None = None,
+    end_ms: int | None = None,
+    max_stale_hours: float = 72.0,
+) -> list[dict]:
+    """Fetch OKX USDT-margined Perpetual Swap candles (works from US IPs; supports pagination >100)."""
+    inst = _to_okx_swap_inst(symbol)
+    bar = OKX_BAR_MAP.get(interval)
+    step_ms = OKX_BAR_MS.get(interval, 86_400_000)
+    if not inst or not bar:
+        raise ValueError(f"unsupported OKX swap symbol/interval: {symbol}/{interval}")
+
+    by_ts: dict[int, dict] = {}
+    after_cursor: int | None = (end_ms + step_ms) if end_ms is not None else None
+    remaining = max(1, limit)
+    for _page in range(3):
+        batch = min(100, remaining)
+        url = f"{OKX_API_BASE}/api/v5/market/candles?instId={urllib.parse.quote(inst)}&bar={bar}&limit={batch}"
+        if after_cursor is not None:
+            url += f"&after={after_cursor}"
+        data = http_get_json(url, timeout=10)
+        rows = data.get("data") or []
+        if not rows:
+            break
+        for r in rows:
+            ts_ms = int(r[0])
+            if start_ms is not None and ts_ms < start_ms:
+                continue
+            if end_ms is not None and ts_ms > end_ms:
+                continue
+            by_ts[ts_ms] = {
+                "open_time": ts_ms,
+                "ts": ts_ms // 1000,
+                "open": float(r[1]),
+                "high": float(r[2]),
+                "low": float(r[3]),
+                "close": float(r[4]),
+                "close_time": ts_ms + step_ms - 1,
+            }
+        oldest_ms = min(int(r[0]) for r in rows)
+        if start_ms is not None and oldest_ms <= start_ms:
+            break
+        if len(rows) < batch or len(by_ts) >= limit:
+            break
+        after_cursor = oldest_ms
+        remaining = limit - len(by_ts)
+
+    if not by_ts:
+        raise ValueError(f"empty OKX swap klines for {inst}")
+    out = [by_ts[k] for k in sorted(by_ts.keys())]
+    if len(out) > limit:
+        out = out[-limit:]
+    age_ms = time.time() * 1000.0 - out[-1]["close_time"]
+    if max_stale_hours > 0 and age_ms > max_stale_hours * 3600.0 * 1000.0:
+        raise ValueError(f"stale OKX swap klines for {inst} ({age_ms / 3600000.0:.1f}h old)")
+    return out
+
+
 def fetch_fapi_or_vision_klines(
     symbol: str,
     interval: str,
@@ -314,7 +402,7 @@ def fetch_fapi_or_vision_klines(
     end_ms: int | None = None,
     max_stale_hours: float = 72.0,
 ) -> tuple[list[dict], str]:
-    """Try Binance Futures fapi first; on failure (e.g. HTTP 451 on US VPS), fall back to safe Vision mirror."""
+    """Cascade: Binance Futures fapi -> OKX USDT-SWAP -> safe Binance Vision mirror (crypto/gold only)."""
     try:
         if start_ms is None and end_ms is None:
             return fetch_fapi_klines(symbol, interval, limit, max_stale_hours=max_stale_hours), "fapi"
@@ -340,17 +428,34 @@ def fetch_fapi_or_vision_klines(
         ]
         return out, "fapi"
     except Exception:
+        pass
+
+    try:
         return (
-            fetch_vision_klines_safe(
+            fetch_okx_swap_klines(
                 symbol,
                 interval,
-                limit,
+                limit=limit,
                 start_ms=start_ms,
                 end_ms=end_ms,
                 max_stale_hours=max_stale_hours,
             ),
-            "vision",
+            "okx",
         )
+    except Exception:
+        pass
+
+    return (
+        fetch_vision_klines_safe(
+            symbol,
+            interval,
+            limit,
+            start_ms=start_ms,
+            end_ms=end_ms,
+            max_stale_hours=max_stale_hours,
+        ),
+        "vision",
+    )
 
 
 def fetch_swissquote_xauusd() -> float:
@@ -412,7 +517,7 @@ def fetch_daily_closed_with_fallback(
     item: dict,
     min_closed_candles: int = 90,
 ) -> tuple[list[dict], int, str, str]:
-    """Fetch closed 1d candles: fapi FIRST -> safe Vision mirror (active crypto/gold only) -> Yahoo Finance.
+    """Fetch closed 1d candles: fapi FIRST -> OKX USDT-SWAP -> safe Vision mirror -> Yahoo Finance.
 
     Returns (closed_candles, effective_annual_days, resolved_source, resolved_symbol).
     """
@@ -433,7 +538,18 @@ def fetch_daily_closed_with_fallback(
         except Exception as e:
             fapi_err = e
 
-        # If fapi is geo-blocked (HTTP 451 on US VPS), allow Vision ONLY for verified active crypto/gold
+        # Tier 2: OKX USDT-SWAP perpetuals (accessible from US IPs, covers BTC/ETH/QQQ/NVDA/XAU)
+        try:
+            kl = fetch_okx_swap_klines(fapi_sym, "1d", limit=200)
+            if len(kl) >= 2:
+                kl = kl[:-1]
+            if len(kl) >= min_closed_candles:
+                okx_ann = int(item.get("fapi_annual_days", 365))
+                return kl, okx_ann, "okx", fapi_sym
+        except Exception:
+            pass
+
+        # Tier 3: Binance Vision mirror ONLY for verified active crypto/gold
         if fapi_sym in VISION_SAFE_SYMBOLS:
             try:
                 kl = fetch_vision_klines_safe(fapi_sym, "1d", 220)
@@ -541,12 +657,12 @@ def cmd_spike(cfg: dict, dry_run: bool) -> int:
 
                 if fapi_sym:
                     try:
-                        kl = fetch_fapi_klines(fapi_sym, "1d", 2)
+                        kl, src_used = fetch_fapi_or_vision_klines(fapi_sym, "1d", 2)
                         if len(kl) >= 2:
                             prev_close = kl[-2]["close"]
                             price = kl[-1]["close"]
                             day_ts = kl[-1]["ts"]
-                            used_sym = fapi_sym
+                            used_sym = fapi_sym if src_used == "fapi" else f"{fapi_sym}({src_used})"
                     except Exception:
                         price = None
 
@@ -968,7 +1084,7 @@ def cmd_digest(cfg: dict, dry_run: bool) -> int:
                     live_price = fetch_swissquote_xauusd()
                 except Exception:
                     live_price = None
-            elif src_used in ("fapi", "vision"):
+            elif src_used in ("fapi", "okx", "vision"):
                 try:
                     kl1, _ = fetch_fapi_or_vision_klines(resolved_sym, "1m", 2)
                     if kl1:
