@@ -1022,11 +1022,7 @@ def cmd_news(cfg: dict, dry_run: bool) -> int:
     sent_guids = []
     for it in to_send:
         clean_title = it["title"].lstrip("* ").strip()
-        if it["hits"]:
-            tag = " / ".join(it["hits"][:2])
-            title = f"重点 · {tag}"
-        else:
-            title = "方程式快讯"
+        title = "方程式快讯"
         t_str = it["pub_dt"].astimezone(tz).strftime("%m-%d %H:%M") if it["pub_dt"] else now_local_str(tz_h)
         raw_lines = [ln.lstrip("*•- ").strip() for ln in it["snippet"].split(" | ") if ln.strip()]
         dedup_lines = [
