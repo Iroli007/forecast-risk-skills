@@ -948,7 +948,8 @@ def cmd_news(cfg: dict, dry_run: bool) -> int:
         return 1
 
     keywords = list(rss_cfg.get("priority_keywords") or [])
-    push_all = bool(rss_cfg.get("realtime_push_all", False))
+    blacklist_keywords = list(rss_cfg.get("blacklist_keywords") or [])
+    push_all = bool(rss_cfg.get("realtime_push_all", True))
     max_per_run = int(rss_cfg.get("realtime_max_per_run", 5))
 
     parsed = []
@@ -967,6 +968,8 @@ def cmd_news(cfg: dict, dry_run: bool) -> int:
             except Exception:
                 pub_dt = None
         hits = match_keywords(title + "\n" + desc, keywords)
+        clean_t = title.lstrip("* ").strip()
+        is_blacklisted = any(bk.lower() in clean_t.lower() for bk in blacklist_keywords if bk)
         snippet_lines = [
             ln.strip()
             for ln in desc.splitlines()
@@ -982,6 +985,7 @@ def cmd_news(cfg: dict, dry_run: bool) -> int:
                 "guid": guid,
                 "pub_dt": pub_dt,
                 "hits": hits,
+                "blacklisted": is_blacklisted,
                 "snippet": snippet,
             }
         )
@@ -996,8 +1000,9 @@ def cmd_news(cfg: dict, dry_run: bool) -> int:
 
     new_items = [it for it in parsed if it["guid"] not in seen_set]
     if dry_run and not initialized:
-        new_items = [it for it in parsed if it["hits"]][:3] if not push_all else parsed[:3]
+        new_items = [it for it in parsed if not it["blacklisted"]][:3]
     else:
+        new_items = [it for it in new_items if not it["blacklisted"]]
         if not push_all:
             new_items = [it for it in new_items if it["hits"]]
 
@@ -1005,8 +1010,8 @@ def cmd_news(cfg: dict, dry_run: bool) -> int:
     to_send = new_items[:max_per_run]
 
     if not to_send:
-        if not dry_run and not push_all:
-            # Record non-matching seen GUIDs too so we don't re-scan them forever
+        if not dry_run:
+            # Record blacklisted / filtered seen GUIDs so they are not re-evaluated every run
             unseen_all = [it["guid"] for it in parsed if it["guid"] not in seen_set]
             if unseen_all:
                 state["seen_realtime_guids"] = (seen_list + unseen_all)[-400:]
@@ -1048,7 +1053,7 @@ def cmd_news(cfg: dict, dry_run: bool) -> int:
         unseen_non_sent = [
             it["guid"] for it in parsed
             if it["guid"] not in seen_set and it["guid"] not in set(sent_guids)
-            and (not push_all and not it["hits"] or it in new_items[max_per_run:])
+            and (it["blacklisted"] or (not push_all and not it["hits"]) or it in new_items[max_per_run:])
         ]
         state["seen_realtime_guids"] = (seen_list + sent_guids + unseen_non_sent)[-400:]
         save_json_atomic(state_file, state)
