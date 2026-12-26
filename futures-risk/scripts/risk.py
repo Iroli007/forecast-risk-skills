@@ -3,9 +3,10 @@
 
 Zero external dependencies (Python 3 stdlib only). Zero spot or prediction-market assumptions.
 Commands:
-  trade  - Structure stop, net R:R>=2.0 gate, ATR/liquidation safety, 0.8x-1.1x reversal check & 1.5R/2R trail prices
+  trade  - Structure stop, net R:R>=2.0 gate, Short-Term 3-slice 10x/5x cap, ATR/liq safety & 0.8x-1.1x reversal check
   sim    - Monte Carlo drawdown, losing-streak & ruin stress test for risk_pct sizing
-  log    - Append 1 closed futures trade to local Obsidian CSV journal & auto-rebuild _实盘归因总览.md
+  log    - Append 1 closed futures trade to isolated horizon CSV & auto-rebuild _实盘归因总览.md
+  reset  - Reset Short-Term current-epoch -30% drawdown & 100-trade counter to 0 after review & level step-down
   audit  - Compute realized R, equity/max-DD, Wilson 95%% win-rate CI, strategy & leakage attribution & Tier-0 progress
   test   - Run built-in deterministic self-tests
 """
@@ -39,6 +40,30 @@ HORIZON_MD_MAP = {
     "短线4H": "_实盘归因总览-短线4H.md",
     "长线趋势": "_实盘归因总览-长线趋势.md",
 }
+EPOCH_STATE_NAME = ".epoch_state.json"
+SHORT_TERM_DD_LIMIT = 0.30
+LONG_TERM_DD_LIMIT = 0.20
+LONG_TERM_DEEP_DD_LIMIT = 0.30
+LONG_TERM_RECOVERY_CLEAR_DD = 0.10
+LONG_TERM_HALF_RISK_CAP = 0.01
+
+
+def _load_epoch_state(journal_dir: str) -> dict[str, Any]:
+    path = Path(journal_dir) / EPOCH_STATE_NAME
+    if not path.is_file():
+        return {}
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _save_epoch_state(journal_dir: str, state: dict[str, Any]) -> Path:
+    base = Path(journal_dir)
+    base.mkdir(parents=True, exist_ok=True)
+    path = base / EPOCH_STATE_NAME
+    path.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return path
 
 
 def resolve_journal_files(horizon: str | None = None) -> tuple[str, str]:
@@ -205,13 +230,22 @@ def _check_journal_guardrails(
     Daily breakers: >=3 consecutive losses (incl. cross-day), >=3 daily losses, 24h <= -3R,
     24h drawdown <= -10%, or reversal double-stop -> 24h hard lock.
     Weekly breaker: <= -6R -> pause week.
-    Peak drawdown breaker: cumulative DD >= 20% AND latest trade in 24h was a LOSS -> 24h lock
-    (never re-locks on winning trades!).
+    Account drawdown breakers (decoupled by horizon):
+      - 短线4H: current-epoch DD >= 30% triggers review + level step-down lock until `risk.py reset` resets DD to 0%.
+      - 长线趋势 (Option A):
+          * First crossing of >= 20% overall DD locks 7 days (rest 1-2 weeks & re-evaluate macro regime/reversal);
+          * After 7d rest, enters Half-Risk Recovery Mode (risk_pct <= 1.0% cap; normal underwater losses do NOT re-lock 24h);
+          * Recovers full 2% sizing once DD climbs back inside <= 10% (if DD worsens across >= 30%, locks 14 days).
     """
     csv_name, _ = resolve_journal_files(horizon)
     csv_path = Path(journal_dir) / csv_name
     journal_checked = csv_path.is_file()
     rows = _load_journal_rows(journal_dir, csv_name=csv_name) if journal_checked else []
+
+    epoch_state = _load_epoch_state(journal_dir) if horizon == "短线4H" else {}
+    h_epoch = epoch_state.get("短线4H", {}) if horizon == "短线4H" else {}
+    reset_idx = min(int(h_epoch.get("reset_row_count", 0) or 0), len(rows)) if horizon == "短线4H" else 0
+    epoch_num = int(h_epoch.get("epoch", 1) or 1) if horizon == "短线4H" else 1
 
     yesterday = today - dt.timedelta(days=1)
     cur_iso_week = today.isocalendar()[:2]
@@ -230,10 +264,18 @@ def _check_journal_guardrails(
     last_loss_in_24h = False
     eq = 1.0
     peak = 1.0
+    epoch_eq = 1.0
+    epoch_peak = 1.0
+    epoch_trade_count = 0
     consecutive_losses = 0
-    latest_trade_in_24h_was_loss = False
+    lt_in_half_risk_recovery = False
+    lt_breach_20_rd: dt.date | None = None
+    lt_breach_20_dt: dt.datetime | None = None
+    lt_breach_30_rd: dt.date | None = None
+    lt_breach_30_dt: dt.datetime | None = None
+    lt_prev_dd = 0.0
 
-    for r in rows:
+    for idx, r in enumerate(rows):
         try:
             rd, r_dt = _parse_trade_timestamp(r["date"])
         except Exception:
@@ -264,13 +306,39 @@ def _check_journal_guardrails(
         eq = max(0.0, eq * (1.0 + pnl_pct))
         if eq > peak:
             peak = eq
-        latest_trade_in_24h_was_loss = in_24h and is_loss
+        step_dd = (1.0 - eq / peak) if peak > 0 else 1.0
 
-        # Track cross-day consecutive losses (breakeven 0R does not break or add to streak)
-        if is_loss:
-            consecutive_losses += 1
-        elif r_val > 0:
-            consecutive_losses = 0
+        if idx >= reset_idx:
+            epoch_trade_count += 1
+            epoch_eq = max(0.0, epoch_eq * (1.0 + pnl_pct))
+            if epoch_eq > epoch_peak:
+                epoch_peak = epoch_eq
+            if is_loss:
+                consecutive_losses += 1
+            elif r_val > 0:
+                consecutive_losses = 0
+
+        if horizon != "短线4H":
+            if not lt_in_half_risk_recovery:
+                if step_dd >= LONG_TERM_DD_LIMIT - 1e-9:
+                    lt_in_half_risk_recovery = True
+                    lt_breach_20_rd, lt_breach_20_dt = rd, r_dt
+                    consecutive_losses = 0  # 7-day macro cooldown absorbs prior loss streak
+                    if step_dd >= LONG_TERM_DEEP_DD_LIMIT - 1e-9:
+                        lt_breach_30_rd, lt_breach_30_dt = rd, r_dt
+            else:
+                if step_dd <= LONG_TERM_RECOVERY_CLEAR_DD + 1e-9:
+                    lt_in_half_risk_recovery = False
+                    lt_breach_20_rd = lt_breach_20_dt = None
+                    lt_breach_30_rd = lt_breach_30_dt = None
+                elif lt_prev_dd < LONG_TERM_DEEP_DD_LIMIT - 1e-9 and step_dd >= LONG_TERM_DEEP_DD_LIMIT - 1e-9:
+                    lt_breach_30_rd, lt_breach_30_dt = rd, r_dt
+                    consecutive_losses = 0  # 14-day secondary cooldown absorbs prior streak
+            lt_prev_dd = step_dd
+
+        if idx < reset_idx and horizon == "短线4H":
+            # Pre-reset completed epoch does not lock the freshly stepped-down new epoch
+            continue
 
         if in_daily:
             today_pnl_pct += pnl_pct
@@ -295,7 +363,9 @@ def _check_journal_guardrails(
 
     week_pnl_pct = min(iso_week_pnl_pct, rolling_7d_pnl_pct)
     week_r = min(iso_week_r, rolling_7d_r)
-    cur_dd = (1.0 - eq / peak) if peak > 0 else 0.0
+    lifetime_dd = (1.0 - eq / peak) if peak > 0 else 0.0
+    epoch_dd = (1.0 - epoch_eq / epoch_peak) if epoch_peak > 0 else 0.0
+    cur_dd = epoch_dd if horizon == "短线4H" else lifetime_dd
 
     t1 = _evaluate_tier1_status(
         rows,
@@ -316,10 +386,37 @@ def _check_journal_guardrails(
     if reversal and resolved_prev is None and last_loss_risk_pct is not None:
         resolved_prev = last_loss_risk_pct
 
+    def _in_lt_cooldown(b_rd: dt.date | None, b_dt: dt.datetime | None, days: int) -> bool:
+        if b_rd is None:
+            return False
+        if now_dt is not None and b_dt is not None:
+            return 0.0 <= (now_dt - b_dt).total_seconds() < days * 86400.0
+        return 0 <= (today - b_rd).days < days
+
+    lt_in_30_cooldown = horizon != "短线4H" and lt_in_half_risk_recovery and _in_lt_cooldown(lt_breach_30_rd, lt_breach_30_dt, 14)
+    lt_in_20_cooldown = horizon != "短线4H" and lt_in_half_risk_recovery and _in_lt_cooldown(lt_breach_20_rd, lt_breach_20_dt, 7)
+
     hard_lock: str | None = None
     g_warnings: list[str] = []
 
-    if consecutive_losses >= 3 and (last_loss_in_24h or today_losses >= 1):
+    if horizon == "短线4H" and cur_dd >= SHORT_TERM_DD_LIMIT - 1e-9:
+        hard_lock = "LOCKED_SHORT_TERM_30PCT_REVIEW_RESET"
+        g_warnings.append(
+            f"HARD LOCK (短线 -30% 复盘降级触发): 本轮(第{epoch_num}轮)累计回撤已达 {cur_dd:.2%} (>={SHORT_TERM_DD_LIMIT:.0%})！"
+            "请开启冷静期并进入大复盘阶段，将短线账户降级至下一/下两级或起始点（仓位依旧切 1/3），"
+            "完成后运行 `risk.py reset --horizon 短线4H --note '降级复盘重开'` 将 -30% 回撤重置归 0%"
+        )
+    elif lt_in_30_cooldown:
+        hard_lock = "LOCKED_LONG_TERM_30PCT_14D_COOLDOWN"
+        g_warnings.append(
+            f"HARD LOCK (长线 -30% 二次停机 14 天): 水下回撤进一步跌破 -30%（当前 {cur_dd:.2%}），强制空仓休整 14 天重审宏观大周期结构（低谷期绝不充钱）"
+        )
+    elif lt_in_20_cooldown:
+        hard_lock = "LOCKED_LONG_TERM_20PCT_7D_COOLDOWN"
+        g_warnings.append(
+            f"HARD LOCK (长线 -20% 强制空仓冷静 7–14 天): 整体累计回撤突破 -20%（当前 {cur_dd:.2%}），强制空仓休息至少 7 天（跳出执念审视大周期牛熊是否已反转该换方向；低谷期绝不充钱）"
+        )
+    elif consecutive_losses >= 3 and (last_loss_in_24h or today_losses >= 1):
         hard_lock = "LOCKED_CONSECUTIVE_3_LOSSES_24H"
         g_warnings.append(
             f"HARD LOCK: {consecutive_losses} consecutive stop-outs (including cross-day) — rest a full 24h AND enable exchange Cooling-off Period"
@@ -334,15 +431,15 @@ def _check_journal_guardrails(
         g_warnings.append(
             f"HARD LOCK: active 24h window has {today_losses} loss(es), {today_r:+.2f}R, {today_pnl_pct:+.2%} (limits: 3 losses, -3R, -10% daily drawdown, or reversal double-stop); rest 24h & enable exchange Cooling-off"
         )
-    elif cur_dd >= 0.20 - 1e-9 and latest_trade_in_24h_was_loss:
-        hard_lock = "LOCKED_PEAK_DRAWDOWN_20PCT"
-        g_warnings.append(
-            f"HARD LOCK: account cumulative drawdown reached {cur_dd:.2%} (>=20%) after a loss — rest 1–3 days & enable exchange Cooling-off; 0A: step down 1R to real balance 3% (no withdrawal/no top-up); 0B/1/2: withdraw funds to cool off & drop back 1–2 levels (NEVER top up in a slump)"
-        )
     elif week_r <= -6.0 + 1e-9:
         hard_lock = "LOCKED_WEEKLY_CIRCUIT_BREAKER"
         g_warnings.append(
             f"HARD LOCK: weekly/7d PnL is {week_r:+.2f}R ({week_pnl_pct:+.2%}, <= -6R weekly limit); PAUSE LIVE TRADING THIS WEEK"
+        )
+    elif horizon != "短线4H" and lt_in_half_risk_recovery and risk_pct > LONG_TERM_HALF_RISK_CAP + 1e-9:
+        hard_lock = "REJECT_LONG_TERM_UNDERWATER_HALF_RISK_CAP"
+        g_warnings.append(
+            f"长线水下砍半爬坑上限生效：当前回撤 {cur_dd:.2%}（尚未爬回峰值 -10% 以内），单笔风险强制减半 <= 1.00%（传入 {risk_pct:.2%}）；请将 --risk-pct 降至 0.01 以下爬坑"
         )
     elif reversal and tier_level == "TIER_0":
         hard_lock = "REJECT_TIER0_NO_REVERSAL"
@@ -365,22 +462,34 @@ def _check_journal_guardrails(
         g_warnings.append(
             "A+ tier BLOCKED: loss recorded within past 24h; downgrade to normal tier"
         )
-    elif tier_level == "TIER_0" and risk_pct > 0.03 + 1e-9:
+    elif horizon == "长线趋势" and tier_norm == "a_plus" and risk_pct > 0.05 + 1e-9:
+        hard_lock = "REJECT_LONG_TERM_LOTTERY_5PCT_CAP_EXCEEDED"
+        g_warnings.append(
+            f"长线 A+ 年度共振期权彩票仓硬上限为 5.00%（传入 {risk_pct:.2%}）；请压回 3%–5% 以内并单切独立逐仓"
+        )
+    elif tier_level == "TIER_0" and not (horizon == "长线趋势" and tier_norm == "a_plus") and risk_pct > 0.03 + 1e-9:
         hard_lock = "REJECT_TIER0_RISK_CAP_EXCEEDED"
         g_warnings.append(
-            f"Tier-0 hard-caps risk_pct at 3.00% (got {risk_pct:.2%}; confirmed short-term 1R=3%)"
+            f"Tier-0 hard-caps risk_pct at 3.00% (got {risk_pct:.2%}; confirmed short-term 1R=3%, long-term normal 1R=2%)"
             + strat_hint
         )
 
-    if cur_dd >= 0.20 - 1e-9 and hard_lock != "LOCKED_PEAK_DRAWDOWN_20PCT":
+    if horizon == "短线4H" and epoch_trade_count >= 100:
         g_warnings.append(
-            f"DRAWDOWN_STEP_DOWN_CAUTION: account cumulative drawdown is {cur_dd:.2%} (>=20%); ensure 1R is stepped down to real balance (0A) or you stepped back 1–2 levels after cooling off (0B/1/2), and NEVER top up during a slump"
+            f"REVIEW_MILESTONE_100_TRADES: 本轮短线已满 {epoch_trade_count} 笔订单（>=100 笔复盘触发条件），请执行阶段大复盘（如需重开新一轮计数可运行 `risk.py reset --horizon 短线4H`）"
+        )
+    if horizon != "短线4H" and lt_in_half_risk_recovery and hard_lock is None:
+        g_warnings.append(
+            f"LONG_TERM_HALF_RISK_RECOVERY_ACTIVE: 长线处于水下砍半爬坑模式（当前回撤 {cur_dd:.2%}，单笔风险 <=1.00% 正常开单不再每亏一单锁 24h；净值爬回峰值 -10% 以内自动恢复 2% 常规档位）"
         )
 
     return {
         "journal_checked": journal_checked,
         "journal_csv": csv_name,
         "today": now_dt.strftime("%Y-%m-%dT%H:%M") if now_dt is not None else today.isoformat(),
+        "epoch": epoch_num,
+        "epoch_trade_count": epoch_trade_count,
+        "long_term_half_risk_recovery": lt_in_half_risk_recovery,
         "today_losses": today_losses,
         "consecutive_losses": consecutive_losses,
         "today_r": _round(today_r, 3),
@@ -388,6 +497,7 @@ def _check_journal_guardrails(
         "week_r": _round(week_r, 3),
         "week_pnl_pct": _round(week_pnl_pct, 4),
         "current_peak_drawdown": _round(cur_dd, 4),
+        "lifetime_peak_drawdown": _round(lifetime_dd, 4),
         "had_loss_24h": had_loss_24h,
         "had_aplus_loss_72h": had_aplus_loss_72h,
         "tier_level": tier_level,
@@ -417,14 +527,14 @@ def calc_trade(
     strategy: str | None = None,
     prev_risk_pct: float | None = None,
     reversal: bool = False,
-    tp1: float | None = None,
-    partial_pct: float = 0.50,
     journal_dir: str | None = DEFAULT_JOURNAL_DIR,
     today_str: str | None = None,
     reason: str | None = None,
     horizon: str | None = None,
+    symbol: str | None = None,
+    max_slice_lev: float | None = None,
 ) -> dict[str, Any]:
-    """Verify a pure futures/perp trade via objective geometry, ATR, liquidation & reversal bounds."""
+    """Verify a pure futures/perp trade via objective geometry, 3-slice cap, ATR, liquidation & reversal bounds."""
     if entry <= 0 or stop <= 0 or target <= 0:
         raise ValueError("entry, stop, and target must be positive numbers")
     if entry == stop or entry == target:
@@ -441,10 +551,8 @@ def calc_trade(
         raise ValueError("atr must be positive")
     if liq is not None and liq <= 0:
         raise ValueError("liq (liquidation price) must be positive")
-    if tp1 is not None and tp1 <= 0:
-        raise ValueError("tp1 (first structure target) must be positive")
-    if not (0.0 < partial_pct <= 1.0):
-        raise ValueError("partial_pct must be in (0, 1.0] (e.g. 0.5 for 50%)")
+    if max_slice_lev is not None and max_slice_lev <= 0:
+        raise ValueError("max_slice_lev must be positive")
     if prev_risk_pct is not None and not (0.0 < prev_risk_pct <= 0.25):
         raise ValueError("prev_risk_pct must be in (0, 0.25]")
     tier_norm = tier.strip().lower()
@@ -488,7 +596,7 @@ def calc_trade(
 
     warnings: list[str] = []
 
-    # Partial TP & exact round-trip fee breakeven trail stop (excludes future unincurred holding-period funding)
+    # Exact round-trip fee breakeven trail stop & 1.5R / 2.0R reference prices (single clean exit; TP1 partial exits dropped)
     ref_1_5r = entry + sgn * (1.5 * effective_stop + target_cost_dist)
     ref_2_0r = entry + sgn * (2.0 * effective_stop + target_cost_dist)
     if direction == "LONG":
@@ -496,56 +604,20 @@ def calc_trade(
     else:
         be_trail_stop = entry * max(0.0, 1.0 - half_fee_rate) / (1.0 + half_fee_rate)
 
+    effective_rr = full_target_effective_rr
     exit_plan: dict[str, Any] = {
-        "partial_close_pct": _round(partial_pct, 4),
-        "breakeven_trail_stop_after_partial": _round(be_trail_stop, 4),
+        "breakeven_trail_stop": _round(be_trail_stop, 4),
+        "reference_tp_at_1_5r": _round(ref_1_5r, 4),
+        "reference_tp_at_2_0r": _round(ref_2_0r, 4),
     }
-    realistic_tp1_be_rr: float | None = None
-    realistic_tp1_be_wr: float | None = None
-    if tp1 is not None:
-        if (direction == "LONG" and tp1 <= entry) or (direction == "SHORT" and tp1 >= entry):
-            raise ValueError(f"tp1 ({tp1}) must lie on the profit side of entry ({entry}) for {direction}")
-        tp1_dist = abs(tp1 - entry)
-        tp1_fee_dist = (entry + tp1) * half_fee_rate
-        tp1_net_dist = tp1_dist - (tp1_fee_dist + funding_dist)
-        tp1_net_r = tp1_net_dist / effective_stop
-        locked_r = tp1_net_r * partial_pct
-        blended_effective_rr = partial_pct * tp1_net_r + (1.0 - partial_pct) * full_target_effective_rr
-        # Realistic 50%-BE reference: if half of TP1 hits reverse to BE stop (0R) instead of reaching full target
-        realistic_tp1_be_rr = locked_r + (1.0 - partial_pct) * 0.5 * full_target_effective_rr
-        realistic_tp1_be_wr = 1.0 / (1.0 + realistic_tp1_be_rr) if realistic_tp1_be_rr > 0 else 1.0
-        if tp1_net_dist <= 0:
-            warnings.append("tp1 distance does not even cover round-trip fees/funding")
-        if tp1_dist > target_dist:
-            warnings.append(f"tp1 ({tp1}) is further than final target ({target}); verify price order")
-        if blended_effective_rr <= 0:
-            raise ValueError("Blended effective R:R after partial TP1 must remain positive")
-        effective_rr = blended_effective_rr
-        exit_plan.update(
-            {
-                "structure_tp1_price": _round(tp1, 4),
-                "tp1_net_r": _round(tp1_net_r, 3),
-                "locked_r_at_tp1": _round(locked_r, 3),
-                "blended_effective_rr": _round(blended_effective_rr, 3),
-                "realistic_50pct_be_effective_rr": _round(realistic_tp1_be_rr, 3),
-                "realistic_50pct_be_breakeven_win_rate": _round(realistic_tp1_be_wr, 4),
-            }
-        )
-    else:
-        effective_rr = full_target_effective_rr
-        exit_plan.update(
-            {
-                "reference_tp_at_1_5r": _round(ref_1_5r, 4),
-                "reference_tp_at_2_0r": _round(ref_2_0r, 4),
-            }
-        )
 
     eff_breakeven = 1.0 / (1.0 + effective_rr)
 
     required_rr = max(min_rr, 2.5) if tier_norm == "a_plus" else min_rr
     gate_rr_pass = effective_rr >= required_rr
     total_cluster_risk_pct = cluster_open_risk_pct + risk_pct
-    cluster_cap_pass = total_cluster_risk_pct <= 0.04 + 1e-9
+    cluster_cap_limit = 0.05 if (horizon == "长线趋势" and tier_norm == "a_plus" and cluster_open_risk_pct <= 1e-9) else 0.04
+    cluster_cap_pass = total_cluster_risk_pct <= cluster_cap_limit + 1e-9
 
     # Deterministic journal state-machine check (isolated by horizon when provided)
     journal_state: dict[str, Any] | None = None
@@ -599,7 +671,11 @@ def calc_trade(
     # Tier & correlated exposure guardrails
     if tier_norm == "normal" and risk_pct > 0.03 + 1e-9:
         warnings.append(
-            f"normal tier risk_pct ({risk_pct:.2%}) exceeds 3% ceiling (confirmed short-term 1R=3%)"
+            f"normal tier risk_pct ({risk_pct:.2%}) exceeds 3% ceiling (confirmed short-term 1R=3%, long-term normal 1R=2%)"
+        )
+    elif tier_norm == "a_plus" and horizon == "长线趋势" and risk_pct > 0.02 + 1e-9:
+        warnings.append(
+            f"LONG_TERM_LOTTERY_TICKET_REMINDER: 长线 A+ 期权彩票仓 ({risk_pct:.2%}, 封顶 <=5%) 必须单切独立逐仓，脱离成本立刻推含费保本，推保本前绝不加码"
         )
     elif tier_norm == "a_plus" and risk_pct > 0.03 + 1e-9:
         warnings.append(
@@ -659,9 +735,8 @@ def calc_trade(
         }
 
     if not gate_rr_pass:
-        rr_label = "blended effective R:R (with partial TP1)" if tp1 is not None else "effective R:R"
         warnings.append(
-            f"{rr_label} ({effective_rr:.2f}:1) is below {required_rr:.1f}:1 floor; wait for better entry or pass (never tighten stop arbitrarily)"
+            f"effective R:R ({effective_rr:.2f}:1) is below {required_rr:.1f}:1 floor; wait for better entry or pass (never tighten stop arbitrarily)"
         )
 
     # Optional empirical path win-rate check (ONLY from 30+ logged same-strategy trades; NEVER terminal event prob)
@@ -716,21 +791,16 @@ def calc_trade(
     else:
         verdict = "PASS"
 
-    if realistic_tp1_be_rr is not None and realistic_tp1_be_wr is not None:
-        reverse_prompt = (
-            f"理想全达终极目标盈亏平衡胜率为 {eff_breakeven:.1%}（加权 R:R {effective_rr:.2f}:1）；"
-            f"但若 50% 触达 TP1 的尾仓回撤打保本，真实均赢降至 {realistic_tp1_be_rr:.2f}R，真实盈亏平衡触达 TP1 胜率升至 {realistic_tp1_be_wr:.1%}。"
-            f"诚实自检：此类形态长期触达 TP1 胜率是否显著高于 {realistic_tp1_be_wr:.1%}？"
-        )
-    else:
-        reverse_prompt = (
-            f"扣费后盈亏平衡胜率为 {eff_breakeven:.1%}（有效盈亏比 {effective_rr:.2f}:1）。"
-            f"无需编造主观胜率，诚实自检：此类形态长期真实胜率是否显著高于 {eff_breakeven:.1%}？"
-        )
+    reverse_prompt = (
+        f"扣费后盈亏平衡胜率为 {eff_breakeven:.1%}（有效盈亏比 {effective_rr:.2f}:1）。"
+        f"无需编造主观胜率，诚实自检：此类形态长期真实胜率是否显著高于 {eff_breakeven:.1%}？"
+    )
 
+    sym_clean = (symbol or "").strip().upper() or None
     result: dict[str, Any] = {
         "mode": "trade",
         "direction": direction,
+        "symbol": sym_clean,
         "tier": tier_norm,
         "horizon": horizon,
         "strategy": strategy,
@@ -739,15 +809,15 @@ def calc_trade(
             "entry": entry,
             "stop": stop,
             "target": target,
+            "symbol": sym_clean,
             "prob": prob,
             "fee_bps": fee_bps,
             "days": days,
             "funding_bps_day": funding_bps_day,
             "atr": atr,
             "liq": liq,
+            "max_slice_lev": max_slice_lev,
             "prev_risk_pct": prev_risk_pct,
-            "tp1": tp1,
-            "partial_pct": partial_pct,
             "cluster_open_risk_pct": cluster_open_risk_pct,
             "required_min_rr": required_rr,
         },
@@ -760,7 +830,6 @@ def calc_trade(
             "raw_rr": _round(raw_rr, 3),
             "full_target_effective_rr": _round(full_target_effective_rr, 3),
             "effective_rr_after_costs": _round(effective_rr, 3),
-            "tp1_blended_rr_applied": tp1 is not None,
             "raw_breakeven_win_rate": _round(raw_breakeven, 4),
             "effective_breakeven_win_rate": _round(eff_breakeven, 4),
         },
@@ -780,6 +849,9 @@ def calc_trade(
             "journal_checked": journal_state["journal_checked"],
             "journal_csv": journal_state["journal_csv"],
             "today": journal_state["today"],
+            "epoch": journal_state["epoch"],
+            "epoch_trade_count": journal_state["epoch_trade_count"],
+            "long_term_half_risk_recovery": journal_state["long_term_half_risk_recovery"],
             "today_losses": journal_state["today_losses"],
             "consecutive_losses": journal_state["consecutive_losses"],
             "today_r": journal_state["today_r"],
@@ -787,6 +859,7 @@ def calc_trade(
             "week_r": journal_state["week_r"],
             "week_pnl_pct": journal_state["week_pnl_pct"],
             "current_peak_drawdown": journal_state["current_peak_drawdown"],
+            "lifetime_peak_drawdown": journal_state["lifetime_peak_drawdown"],
             "had_loss_24h": journal_state["had_loss_24h"],
             "had_aplus_loss_72h": journal_state["had_aplus_loss_72h"],
             "tier_level": journal_state["tier_level"],
@@ -808,21 +881,75 @@ def calc_trade(
     if capital is not None and not verdict.startswith("LOCKED_"):
         if capital <= 0:
             raise ValueError("capital must be positive")
-        max_loss = capital * risk_pct
-        units = max_loss / effective_stop
-        notional = units * entry
-        implied_lev = notional / capital
-        sizing: dict[str, Any] = {
-            "combat_pool_capital": capital,
-            "risk_pct": risk_pct,
-            "max_loss_amount": _round(max_loss, 2),
-            "position_units": _round(units, 6),
-            "position_notional": _round(notional, 2),
-            "implied_notional_leverage": _round(implied_lev, 3),
-            "partial_close_units": _round(units * partial_pct, 6),
-            "runner_units": _round(units * (1.0 - partial_pct), 6),
-            "total_cluster_risk_pct": _round(total_cluster_risk_pct, 4),
-        }
+        uncapped_max_loss = capital * risk_pct
+        uncapped_units = uncapped_max_loss / effective_stop
+        uncapped_notional = uncapped_units * entry
+
+        if horizon == "短线4H":
+            slice_margin = capital / 3.0
+            if max_slice_lev is not None:
+                static_slice_cap = max_slice_lev
+            elif sym_clean is not None:
+                static_slice_cap = 10.0 if sym_clean.startswith("BTC") else 5.0
+            else:
+                static_slice_cap = 10.0
+            if atr is not None:
+                dyn_slice_cap = 1.0 / (3.0 * (atr / entry))
+                effective_slice_cap = min(static_slice_cap, dyn_slice_cap)
+            else:
+                effective_slice_cap = static_slice_cap
+
+            max_allowed_notional = slice_margin * effective_slice_cap
+            if uncapped_notional > max_allowed_notional + 1e-9:
+                capped_by_slice = True
+                notional = max_allowed_notional
+                units = notional / entry
+                max_loss = units * effective_stop
+                eff_risk_pct = max_loss / capital
+                warnings.append(
+                    f"THREE_SLICE_LEVERAGE_CAP_APPLIED: 窄止损触发三分法逐仓杠杆上限 ({effective_slice_cap:.2f}x, 单份保证金 {slice_margin:.2f})，"
+                    f"已自动缩仓至名义 {notional:.2f}（实际最大亏损 {max_loss:.2f} / {eff_risk_pct:.2%}），严禁破三分法加保证金"
+                )
+            else:
+                capped_by_slice = False
+                notional = uncapped_notional
+                units = uncapped_units
+                max_loss = uncapped_max_loss
+                eff_risk_pct = risk_pct
+
+            sizing: dict[str, Any] = {
+                "sizing_mode": "short_term_3slice_isolated",
+                "combat_pool_capital": capital,
+                "isolated_slice_margin_1_of_3": _round(slice_margin, 2),
+                "slice_leverage_cap": _round(effective_slice_cap, 2),
+                "isolated_slice_leverage": _round(notional / slice_margin, 3),
+                "capped_by_slice_leverage": capped_by_slice,
+                "risk_pct": risk_pct,
+                "effective_risk_pct": _round(eff_risk_pct, 4),
+                "max_loss_amount": _round(max_loss, 2),
+                "position_units": _round(units, 6),
+                "position_notional": _round(notional, 2),
+                "implied_notional_leverage": _round(notional / capital, 3),
+                "total_cluster_risk_pct": _round(cluster_open_risk_pct + eff_risk_pct, 4),
+            }
+            if sym_clean is None and max_slice_lev is None:
+                sizing["asset_cap_note"] = "未传 --symbol 默认按 BTC<=10x 校验；做山寨请传 --symbol ETHUSDT 自动按 <=5x 截断"
+        else:
+            max_loss = uncapped_max_loss
+            units = uncapped_units
+            notional = uncapped_notional
+            implied_lev = notional / capital
+            sizing = {
+                "sizing_mode": "long_term_whole_account_compound",
+                "combat_pool_capital": capital,
+                "risk_pct": risk_pct,
+                "max_loss_amount": _round(max_loss, 2),
+                "position_units": _round(units, 6),
+                "position_notional": _round(notional, 2),
+                "implied_notional_leverage": _round(implied_lev, 3),
+                "total_cluster_risk_pct": _round(total_cluster_risk_pct, 4),
+            }
+
         if kelly_ref is not None:
             rec_pct = float(kelly_ref["recommended_risk_pct"])
             rec_max_loss = capital * rec_pct
@@ -1130,11 +1257,20 @@ def audit_journal(
     target_n = tier1_required_samples(horizon)
     acct_label = horizon if horizon in HORIZON_CSV_MAP else "综合账本"
 
+    epoch_state = _load_epoch_state(journal_dir) if horizon == "短线4H" else {}
+    h_epoch = epoch_state.get("短线4H", {}) if horizon == "短线4H" else {}
+    reset_idx = min(int(h_epoch.get("reset_row_count", 0) or 0), n) if horizon == "短线4H" else 0
+    epoch_num = int(h_epoch.get("epoch", 1) or 1) if horizon == "短线4H" else 1
+
     # Equity & underwater drawdown curve (compounded using risk_pct * realized_r)
     eq = 1.0
     peak = 1.0
     max_dd = 0.0
-    for r in rows:
+    epoch_eq = 1.0
+    epoch_peak = 1.0
+    epoch_max_dd = 0.0
+    lt_half_risk_active = False
+    for idx, r in enumerate(rows):
         pnl_frac = r["risk_pct"] * r["realized_r"]
         eq = max(0.0, eq * (1.0 + pnl_frac))
         if eq > peak:
@@ -1142,7 +1278,22 @@ def audit_journal(
         dd = (1.0 - eq / peak) if peak > 0 else 1.0
         if dd > max_dd:
             max_dd = dd
-    cur_dd = (1.0 - eq / peak) if peak > 0 else 1.0
+        if horizon != "短线4H":
+            if not lt_half_risk_active and dd >= LONG_TERM_DD_LIMIT - 1e-9:
+                lt_half_risk_active = True
+            elif lt_half_risk_active and dd <= LONG_TERM_RECOVERY_CLEAR_DD + 1e-9:
+                lt_half_risk_active = False
+        if idx >= reset_idx:
+            epoch_eq = max(0.0, epoch_eq * (1.0 + pnl_frac))
+            if epoch_eq > epoch_peak:
+                epoch_peak = epoch_eq
+            edd = (1.0 - epoch_eq / epoch_peak) if epoch_peak > 0 else 1.0
+            if edd > epoch_max_dd:
+                epoch_max_dd = edd
+    lifetime_cur_dd = (1.0 - eq / peak) if peak > 0 else 1.0
+    epoch_cur_dd = (1.0 - epoch_eq / epoch_peak) if epoch_peak > 0 else 1.0
+    cur_dd = epoch_cur_dd if horizon == "短线4H" else lifetime_cur_dd
+    epoch_trade_count = n - reset_idx
 
     overall = _summarize_trade_group(rows)
     disc_rows = [r for r in rows if r["disciplined"]]
@@ -1207,9 +1358,21 @@ def audit_journal(
             warnings.append(
                 f"DOWNGRADE_3PCT_TO_2PCT_WARNING: 短线4H disciplined sample (n={len(short_disc)}) E[R]={short_exp:+.3f}R (<=0, win_rate={short_wr:.1%}) — consider stepping down 1R to 2%/1% while refining setup"
             )
-    if cur_dd >= 0.20 - 1e-9:
+    if horizon == "短线4H":
+        if cur_dd >= SHORT_TERM_DD_LIMIT - 1e-9:
+            warnings.append(
+                f"SHORT_TERM_30PCT_REVIEW_TRIGGER: 本轮(第{epoch_num}轮)累计回撤已达 {cur_dd:.2%} (>={SHORT_TERM_DD_LIMIT:.0%})！"
+                "请开启冷静期并进入大复盘阶段，随后账户降级至下一/下两级或起始点（仓位依旧 1/3），"
+                "完成后运行 `risk.py reset --horizon 短线4H --note '...'` 将回撤重置归 0%"
+            )
+        if epoch_trade_count >= 100:
+            warnings.append(
+                f"SHORT_TERM_100_TRADES_REVIEW_TRIGGER: 本轮(第{epoch_num}轮)已满 {epoch_trade_count} 笔订单（>=100 笔复盘触发线），请执行阶段大复盘"
+            )
+    elif lt_half_risk_active:
         warnings.append(
-            f"DRAWDOWN_20PCT_TRIGGER: account cumulative drawdown is {cur_dd:.2%} (>=20%) — 0A: step down 1R to real balance 3% (no withdrawal/no top-up); 0B/1/2: pull funds out to cool off & drop back 1–2 levels (NEVER top up in a slump)"
+            f"LONG_TERM_OPTION_A_HALF_RISK_ACTIVE: 长线账户当前回撤为 {cur_dd:.2%}（已触发过 -20% 线且尚未回到 -10% 以内）—"
+            "首次破 -20% 强制空仓冷静 7–14 天审视大周期反手，恢复后单笔风险强制砍半 <= 1% 爬坑（水下正常止损不再复锁 24h），爬回 -10% 以内恢复 2%（低谷绝不充钱）"
         )
     if tilt_rows:
         tilt_r = sum(r["realized_r"] for r in tilt_rows)
@@ -1235,9 +1398,15 @@ def audit_journal(
     if write_md:
         title_suffix = f" · {horizon}" if horizon in HORIZON_CSV_MAP else ""
         if horizon == "短线4H":
-            milestone_line = f"> - **短线4H 样本进度**：守纪 **`{len(disc_rows)}/100`**（`30` 笔期中纪律与期望体检 → `100` 笔回测毕业解锁阶梯 1）"
+            milestone_line = (
+                f"> - **短线4H 本轮闯关（第 `{epoch_num}` 轮）**：本轮订单 **`{epoch_trade_count}/100`** ｜ 本轮回撤 **`{cur_dd:.2%}`**（`-30%` 或 `100` 笔触发复盘降级并重置回 `0%`）｜ 历史总守纪 **`{len(disc_rows)}/100`**"
+            )
         elif horizon == "长线趋势":
-            milestone_line = f"> - **长线趋势 样本进度**：守纪 **`{len(disc_rows)}/30`**（`20–30` 笔大周期闭环解锁阶梯 1）"
+            lt_mode_tag = "水下砍半爬坑中 (`1R≤1%`)" if lt_half_risk_active else "正常巡航 (`1R=2%`)"
+            milestone_line = (
+                f"> - **长线趋势 样本与状态**：守纪 **`{len(disc_rows)}/30`** ｜ 当前档位：**{lt_mode_tag}**"
+                "（`-20%` 休 7–14 天审视大周期反手 + 水下 `1%` 砍半爬坑至 `-10%` 恢复）"
+            )
         else:
             short_disc_n = len([r for r in disc_rows if r["horizon"] == "短线4H"])
             long_disc_n = len([r for r in disc_rows if r["horizon"] == "长线趋势"])
@@ -1392,7 +1561,11 @@ def audit_journal(
         "equity": {
             "compounded_multiple": _round(eq, 4),
             "current_drawdown": _round(cur_dd, 4),
+            "lifetime_drawdown": _round(lifetime_cur_dd, 4),
             "max_drawdown": _round(max_dd, 4),
+            "epoch": epoch_num,
+            "epoch_trade_count": epoch_trade_count,
+            "epoch_compounded_multiple": _round(epoch_eq, 4),
         },
         "overall": overall,
         "discipline_split": {
@@ -1601,53 +1774,116 @@ def log_trade(
     return out
 
 
+def reset_account_epoch(
+    horizon: str = "短线4H",
+    note: str = "",
+    new_capital: float | None = None,
+    reset_date: str | None = None,
+    journal_dir: str = DEFAULT_JOURNAL_DIR,
+    auto_audit: bool = True,
+) -> dict[str, Any]:
+    """Reset Short-Term current-epoch -30% drawdown & 100-trade counter back to 0 after review & level step-down."""
+    if horizon != "短线4H":
+        raise ValueError("reset_account_epoch currently only applies to --horizon 短线4H (长线趋势 maintains overall -20% curve)")
+    clean_note = (note or "").replace("\r\n", " ").replace("\n", " ").strip()
+    if not clean_note:
+        raise ValueError("note is required when resetting epoch (e.g. '触发-30%复盘，从3000U降级至1500U重开')")
+    if new_capital is not None and new_capital <= 0:
+        raise ValueError("new_capital must be positive")
+
+    csv_name, _ = resolve_journal_files(horizon)
+    rows = _load_journal_rows(journal_dir, csv_name=csv_name)
+    state = _load_epoch_state(journal_dir)
+    prev = state.get(horizon, {})
+    next_epoch = int(prev.get("epoch", 1) or 1) + 1
+    history = list(prev.get("history", []))
+    ts = _format_trade_timestamp(reset_date)
+    entry_rec = {
+        "from_epoch": next_epoch - 1,
+        "to_epoch": next_epoch,
+        "reset_at": ts,
+        "reset_row_count": len(rows),
+        "new_capital": new_capital,
+        "note": clean_note,
+    }
+    history.append(entry_rec)
+    state[horizon] = {
+        "epoch": next_epoch,
+        "reset_row_count": len(rows),
+        "reset_at": ts,
+        "new_capital": new_capital,
+        "note": clean_note,
+        "history": history,
+    }
+    state_path = _save_epoch_state(journal_dir, state)
+    out: dict[str, Any] = {
+        "mode": "reset",
+        "account": horizon,
+        "state_path": str(state_path),
+        "new_epoch": next_epoch,
+        "reset_row_count": len(rows),
+        "current_drawdown_after_reset": 0.0,
+        "new_capital": new_capital,
+        "note": clean_note,
+    }
+    if auto_audit:
+        out["audit"] = audit_journal(journal_dir=journal_dir, write_md=True, horizon=horizon)
+        audit_all_accounts(journal_dir=journal_dir, write_md=True)
+    return out
+
+
 def run_self_tests() -> None:
-    """Deterministic unit tests for pure futures geometry, reversal bounds, ATR/liq & Monte Carlo."""
-    # Test 1: Pure geometry SHORT without --prob + custom structure --tp1 & --partial-pct blended R:R
+    """Deterministic unit tests for pure futures geometry, 3-slice caps, -30% reset vs -20% long-term, & Monte Carlo."""
+    # Test 1: Pure geometry SHORT without --prob (single clean target, no TP1)
     r1 = calc_trade(
-        entry=81, stop=84, target=60, capital=10000, risk_pct=0.01, fee_bps=0, atr=3.0, liq=90, strategy="趋势波段",
-        tp1=75, partial_pct=0.40, journal_dir=None,
+        entry=81, stop=84, target=60, capital=10000, risk_pct=0.01, fee_bps=0, atr=3.0, liq=90,
+        strategy="趋势波段", horizon="长线趋势", journal_dir=None,
     )
     assert r1["direction"] == "SHORT"
     assert r1["gates"]["verdict"] == "PASS"
     assert r1["liquidation_check"]["liq_beyond_stop_pass"] is True
     assert r1["atr_check"]["anti_noise_pass"] is True
-    assert math.isclose(r1["exit_plan"]["structure_tp1_price"], 75.0, rel_tol=1e-6)
-    assert math.isclose(r1["exit_plan"]["tp1_net_r"], 2.0, rel_tol=1e-6)
-    assert math.isclose(r1["exit_plan"]["locked_r_at_tp1"], 0.8, rel_tol=1e-6)
-    # Blended RR = 0.4 * 2.0 + 0.6 * 7.0 = 5.0
     assert math.isclose(r1["geometry"]["full_target_effective_rr"], 7.0, rel_tol=1e-6)
-    assert math.isclose(r1["geometry"]["effective_rr_after_costs"], 5.0, rel_tol=1e-6)
-    assert r1["geometry"]["tp1_blended_rr_applied"] is True
-    assert math.isclose(r1["sizing"]["partial_close_units"], r1["sizing"]["position_units"] * 0.40, abs_tol=1e-5)
+    assert math.isclose(r1["geometry"]["effective_rr_after_costs"], 7.0, rel_tol=1e-6)
+    assert r1["sizing"]["sizing_mode"] == "long_term_whole_account_compound"
 
-    # Test 1b: Partial TP1 drags blended R:R below 2.0 -> REJECT_LOW_RR even though full target is 2.5R
-    r1b = calc_trade(
-        entry=100, stop=95, target=112.5, tp1=105, partial_pct=0.50, fee_bps=0, journal_dir=None,
+    # Test 1b: Short-term 3-slice isolated margin + 5x altcoin / 10x BTC leverage cap auto-truncates narrow-stop sizing!
+    # 2000U short-term -> 1/3 slice = 666.67U; altcoin ETHUSDT 5x cap -> max notional = 3333.33U.
+    # With 1% stop (entry=100, stop=99, target=103, fee_bps=0), 1R=60U uncapped notional would be 6000U (9x slice lev) -> auto-capped to 3333.33U (max loss 33.33U)!
+    r_3slice_alt = calc_trade(
+        entry=100, stop=99, target=103, capital=2000, risk_pct=0.03, fee_bps=0,
+        horizon="短线4H", symbol="ETHUSDT", journal_dir=None,
     )
-    assert math.isclose(r1b["geometry"]["full_target_effective_rr"], 2.5, rel_tol=1e-6)
-    assert math.isclose(r1b["geometry"]["effective_rr_after_costs"], 1.75, rel_tol=1e-6)
-    assert r1b["gates"]["verdict"] == "REJECT_LOW_RR"
+    assert r_3slice_alt["gates"]["verdict"] == "PASS"
+    assert r_3slice_alt["sizing"]["sizing_mode"] == "short_term_3slice_isolated"
+    assert r_3slice_alt["sizing"]["capped_by_slice_leverage"] is True
+    assert math.isclose(r_3slice_alt["sizing"]["isolated_slice_leverage"], 5.0, rel_tol=1e-4)
+    assert math.isclose(r_3slice_alt["sizing"]["position_notional"], 2000.0 / 3.0 * 5.0, rel_tol=1e-3)
+    assert math.isclose(r_3slice_alt["sizing"]["max_loss_amount"], 33.33, abs_tol=0.02)
+
+    # Same 1% stop on BTCUSDT (10x slice cap -> max notional 6666.67U > 6000U) -> NOT capped, full 60U 1R!
+    r_3slice_btc = calc_trade(
+        entry=100, stop=99, target=103, capital=2000, risk_pct=0.03, fee_bps=0,
+        horizon="短线4H", symbol="BTCUSDT", journal_dir=None,
+    )
+    assert r_3slice_btc["sizing"]["capped_by_slice_leverage"] is False
+    assert math.isclose(r_3slice_btc["sizing"]["max_loss_amount"], 60.0, rel_tol=1e-4)
 
     # Test 1c: Negative funding NEVER shrinks stop distance or pushes breakeven stop into loss territory
     r_neg_f = calc_trade(
         entry=100, stop=95, target=115, capital=10000, risk_pct=0.01, fee_bps=20, days=5, funding_bps_day=-10,
-        journal_dir=None,
+        horizon="长线趋势", journal_dir=None,
     )
-    # stop_fee_dist = (100 + 95) * 0.001 = 0.195, stop_dist = 5.0 -> effective_stop must stay 5.195 (NOT shrink to 4.695)
     assert math.isclose(r_neg_f["sizing"]["position_units"], 100.0 / 5.195, rel_tol=1e-5)
-    assert r_neg_f["exit_plan"]["breakeven_trail_stop_after_partial"] >= 100.20 - 1e-6
+    assert r_neg_f["exit_plan"]["breakeven_trail_stop"] >= 100.20 - 1e-6
 
-    # Test 1d: Wide-trend fee scales with actual exit price & TP1 breakeven stop excludes unincurred future funding
+    # Test 1d: Wide-trend fee scales with actual exit price & breakeven stop excludes unincurred future funding
     r_wide = calc_trade(
         entry=100, stop=80, target=200, capital=10000, risk_pct=0.01, fee_bps=20, days=20, funding_bps_day=5,
-        journal_dir=None,
+        horizon="长线趋势", journal_dir=None,
     )
-    # target_fee_dist = (100 + 200) * 0.001 = 0.30, funding_dist = 1.0 -> effective_target = 100 - 1.30 = 98.70
-    # stop_fee_dist = (100 + 80) * 0.001 = 0.18, funding_dist = 1.0 -> effective_stop = 20 + 1.18 = 21.18
     assert math.isclose(r_wide["geometry"]["full_target_effective_rr"], 98.70 / 21.18, rel_tol=1e-4)
-    # Breakeven trail stop after TP1 only covers round-trip fee (~100.2002), NOT +1.00 of 20-day future funding
-    assert math.isclose(r_wide["exit_plan"]["breakeven_trail_stop_after_partial"], 100.2002, abs_tol=1e-4)
+    assert math.isclose(r_wide["exit_plan"]["breakeven_trail_stop"], 100.2002, abs_tol=1e-4)
 
     # Test 2: Reversal bounds (0.8x-1.1x passes in dry-run; >1.1x revenge martingale rejected)
     r_rev_ok = calc_trade(entry=100, stop=95, target=115, risk_pct=0.011, prev_risk_pct=0.01, fee_bps=0, journal_dir=None)
@@ -1822,9 +2058,9 @@ def run_self_tests() -> None:
             )
             assert r_d10["gates"]["verdict"] == "LOCKED_DAILY_CIRCUIT_BREAKER"
 
-        # Test 7e: Cumulative >=20% peak drawdown locks after a LOSS, unlocks after rest, and NEVER re-locks after a WIN!
+        # Test 7e: Decoupled drawdown rules!
+        # (1) 长线趋势 Option A: first crossing >=20% locks 7 days -> then enforces <=1% half-risk cap -> normal underwater loss does NOT re-lock 24h -> climbing back <=10% DD restores full 2% sizing!
         with tempfile.TemporaryDirectory() as tmp_dd20:
-            # Build >=20% cumulative DD without triggering 3-loss or weekly -6R on final day (8 losses separated by tiny wins across weeks)
             seq = [
                 ("2026-11-01T10:00", -1.0), ("2026-11-02T10:00", -1.0), ("2026-11-03T10:00", +0.1),
                 ("2026-11-10T10:00", -1.0), ("2026-11-11T10:00", -1.0), ("2026-11-12T10:00", +0.1),
@@ -1833,35 +2069,126 @@ def run_self_tests() -> None:
             ]
             for ts_d, r_v in seq:
                 log_trade(
-                    symbol="BTCUSDT", direction="LONG", horizon="短线4H", source="纯裸K无观点", strategy="趋势波段",
+                    symbol="BTCUSDT", direction="LONG", horizon="长线趋势", source="有宏观/预案支撑", strategy="趋势波段",
                     risk_pct=0.03, planned_rr=2.0, realized_r=r_v, disciplined=True,
                     trade_date=ts_d, journal_dir=tmp_dd20, auto_audit=False,
                 )
-            # Latest trade (Dec 02) was a loss and cumulative DD >= 20% -> LOCKED_PEAK_DRAWDOWN_20PCT
+            # Same day & 3 days later (<7d): locked in 7-day macro reflection cooldown!
             r_dd_lock = calc_trade(
-                entry=100, stop=95, target=115, capital=1600, risk_pct=0.03, fee_bps=0,
-                horizon="短线4H", journal_dir=tmp_dd20, today_str="2026-12-02T18:00",
+                entry=100, stop=95, target=115, capital=8000, risk_pct=0.01, fee_bps=0,
+                horizon="长线趋势", journal_dir=tmp_dd20, today_str="2026-12-02T18:00",
             )
-            assert r_dd_lock["gates"]["verdict"] == "LOCKED_PEAK_DRAWDOWN_20PCT"
-            # Rest 3 days -> unlocked with caution warning
-            r_dd_after = calc_trade(
-                entry=100, stop=95, target=115, capital=1600, risk_pct=0.03, fee_bps=0,
-                horizon="短线4H", journal_dir=tmp_dd20, today_str="2026-12-05T18:00",
+            assert r_dd_lock["gates"]["verdict"] == "LOCKED_LONG_TERM_20PCT_7D_COOLDOWN"
+            r_dd_day3 = calc_trade(
+                entry=100, stop=95, target=115, capital=8000, risk_pct=0.01, fee_bps=0,
+                horizon="长线趋势", journal_dir=tmp_dd20, today_str="2026-12-05T18:00",
             )
-            assert r_dd_after["gates"]["verdict"] == "PASS"
-            assert any("DRAWDOWN_STEP_DOWN_CAUTION" in w for w in r_dd_after["warnings"])
-            # Come back on Dec 06 and WIN +0.2R (DD still >= 20%) -> MUST NOT RE-LOCK ON A WIN!
+            assert r_dd_day3["gates"]["verdict"] == "LOCKED_LONG_TERM_20PCT_7D_COOLDOWN"
+
+            # After 8 days (2026-12-10): 7d cooldown done -> 2% rejected by half-risk cap, 1% PASSES!
+            r_dd_over_half = calc_trade(
+                entry=100, stop=95, target=115, capital=8000, risk_pct=0.02, fee_bps=0,
+                horizon="长线趋势", journal_dir=tmp_dd20, today_str="2026-12-10T12:00",
+            )
+            assert r_dd_over_half["gates"]["verdict"] == "REJECT_LONG_TERM_UNDERWATER_HALF_RISK_CAP"
+            r_dd_half_ok = calc_trade(
+                entry=100, stop=95, target=115, capital=8000, risk_pct=0.01, fee_bps=0,
+                horizon="长线趋势", journal_dir=tmp_dd20, today_str="2026-12-10T12:00",
+            )
+            assert r_dd_half_ok["gates"]["verdict"] == "PASS"
+            assert r_dd_half_ok["journal_guardrails"]["long_term_half_risk_recovery"] is True
+
+            # Take a normal underwater -1R stop at 1% risk on Dec 11 -> MUST NOT re-lock 24h!
             log_trade(
-                symbol="BTCUSDT", direction="LONG", horizon="短线4H", source="纯裸K无观点", strategy="趋势波段",
-                risk_pct=0.03, planned_rr=2.0, realized_r=+0.2, disciplined=True,
-                trade_date="2026-12-06T10:00", journal_dir=tmp_dd20, auto_audit=False,
+                symbol="BTCUSDT", direction="SHORT", horizon="长线趋势", source="有宏观/预案支撑", strategy="趋势波段",
+                risk_pct=0.01, planned_rr=3.0, realized_r=-1.0, disciplined=True,
+                trade_date="2026-12-11T10:00", journal_dir=tmp_dd20, auto_audit=False,
             )
-            r_dd_win_ok = calc_trade(
-                entry=100, stop=95, target=115, capital=1610, risk_pct=0.03, fee_bps=0,
-                horizon="短线4H", journal_dir=tmp_dd20, today_str="2026-12-06T14:00",
+            r_dd_no_relock = calc_trade(
+                entry=100, stop=95, target=115, capital=7920, risk_pct=0.01, fee_bps=0,
+                horizon="长线趋势", journal_dir=tmp_dd20, today_str="2026-12-11T16:00",
             )
-            assert r_dd_win_ok["gates"]["verdict"] == "PASS"
-            assert "sizing" in r_dd_win_ok
+            assert r_dd_no_relock["gates"]["verdict"] == "PASS"
+            assert "sizing" in r_dd_no_relock
+
+            # Catch a +20R macro trend at 1% (+20% gain brings ~0.78x equity back above 0.93x -> DD < 10%) -> full 2% restored!
+            log_trade(
+                symbol="BTCUSDT", direction="SHORT", horizon="长线趋势", source="有宏观/预案支撑", strategy="趋势波段",
+                risk_pct=0.01, planned_rr=4.0, realized_r=20.0, disciplined=True,
+                trade_date="2026-12-20T10:00", journal_dir=tmp_dd20, auto_audit=False,
+            )
+            r_dd_restored = calc_trade(
+                entry=100, stop=95, target=115, capital=9500, risk_pct=0.02, fee_bps=0,
+                horizon="长线趋势", journal_dir=tmp_dd20, today_str="2026-12-21T10:00",
+            )
+            assert r_dd_restored["gates"]["verdict"] == "PASS"
+            assert r_dd_restored["journal_guardrails"]["long_term_half_risk_recovery"] is False
+
+            # Above water on 长线趋势: A+ synthetic-option lottery ticket allows 3%-5% (including full 5% when single isolated), rejects >5%!
+            r_lt_lotto_ok = calc_trade(
+                entry=100, stop=95, target=120, capital=10000, risk_pct=0.05, tier="a_plus", fee_bps=0,
+                horizon="长线趋势", journal_dir=tmp_dd20, today_str="2026-12-21T12:00",
+            )
+            assert r_lt_lotto_ok["gates"]["verdict"] == "PASS"
+            r_lt_lotto_over = calc_trade(
+                entry=100, stop=95, target=120, capital=10000, risk_pct=0.06, tier="a_plus", fee_bps=0,
+                horizon="长线趋势", journal_dir=tmp_dd20, today_str="2026-12-21T12:00",
+            )
+            assert r_lt_lotto_over["gates"]["verdict"] == "REJECT_LONG_TERM_LOTTERY_5PCT_CAP_EXCEEDED"
+
+        # (2) 短线4H does NOT lock at -21% DD (breathing room up to -30%), locks hard at >= -30% until review + reset to 0%!
+        with tempfile.TemporaryDirectory() as tmp_dd30:
+            seq30 = [
+                ("2026-11-01T10:00", -1.0), ("2026-11-02T10:00", -1.0), ("2026-11-03T10:00", +0.1),
+                ("2026-11-10T10:00", -1.0), ("2026-11-11T10:00", -1.0), ("2026-11-12T10:00", +0.1),
+                ("2026-11-20T10:00", -1.0), ("2026-11-21T10:00", -1.0), ("2026-11-22T10:00", +0.1),
+                ("2026-12-01T10:00", -1.0), ("2026-12-02T10:00", -1.0),
+            ]
+            for ts_d, r_v in seq30:
+                log_trade(
+                    symbol="BTCUSDT", direction="LONG", horizon="短线4H", source="纯裸K无观点", strategy="趋势波段",
+                    risk_pct=0.03, planned_rr=2.0, realized_r=r_v, disciplined=True,
+                    trade_date=ts_d, journal_dir=tmp_dd30, auto_audit=False,
+                )
+            # At ~21% DD on 短线4H: NOT locked!
+            r_s21_ok = calc_trade(
+                entry=100, stop=95, target=115, capital=2400, risk_pct=0.03, fee_bps=0,
+                horizon="短线4H", journal_dir=tmp_dd30, today_str="2026-12-02T18:00",
+            )
+            assert r_s21_ok["gates"]["verdict"] == "PASS"
+            # Push past -30% DD (~13 net -1R losses at 3% compound)
+            more_losses = [
+                ("2026-12-03T10:00", +0.1), ("2026-12-08T10:00", -1.0), ("2026-12-09T10:00", -1.0),
+                ("2026-12-10T10:00", +0.1), ("2026-12-15T10:00", -1.0), ("2026-12-16T10:00", -1.0),
+                ("2026-12-17T10:00", +0.1), ("2026-12-18T10:00", -1.0),
+            ]
+            for ts_d, r_v in more_losses:
+                log_trade(
+                    symbol="BTCUSDT", direction="LONG", horizon="短线4H", source="纯裸K无观点", strategy="趋势波段",
+                    risk_pct=0.03, planned_rr=2.0, realized_r=r_v, disciplined=True,
+                    trade_date=ts_d, journal_dir=tmp_dd30, auto_audit=False,
+                )
+            # Even 5 days later without reset, 短线4H stays locked for review & level step-down!
+            r_s30_locked = calc_trade(
+                entry=100, stop=95, target=115, capital=2000, risk_pct=0.03, fee_bps=0,
+                horizon="短线4H", journal_dir=tmp_dd30, today_str="2026-12-21T10:00",
+            )
+            assert r_s30_locked["gates"]["verdict"] == "LOCKED_SHORT_TERM_30PCT_REVIEW_RESET"
+            assert "sizing" not in r_s30_locked
+            # Execute review + step down from 3000U to 1500U & reset DD to 0%!
+            rst = reset_account_epoch(
+                horizon="短线4H", new_capital=1500, note="触发-30%复盘，降级至1500U重开",
+                reset_date="2026-12-22T10:00", journal_dir=tmp_dd30, auto_audit=True,
+            )
+            assert rst["new_epoch"] == 2
+            assert rst["audit"]["equity"]["current_drawdown"] == 0.0
+            r_s_reset_ok = calc_trade(
+                entry=100, stop=95, target=115, capital=1500, risk_pct=0.03, fee_bps=0,
+                horizon="短线4H", journal_dir=tmp_dd30, today_str="2026-12-22T12:00",
+            )
+            assert r_s_reset_ok["gates"]["verdict"] == "PASS"
+            assert r_s_reset_ok["journal_guardrails"]["current_peak_drawdown"] == 0.0
+            assert r_s_reset_ok["journal_guardrails"]["epoch"] == 2
 
         # Test 7f: 短线4H requires 100 disciplined +EV trades for Tier-1 (30 trades stays Tier-0!)
         with tempfile.TemporaryDirectory() as tmp_s100:
@@ -1877,11 +2204,6 @@ def run_self_tests() -> None:
             )
             assert r_s35["journal_guardrails"]["tier_level"] == "TIER_0"
             assert r_s35["gates"]["verdict"] == "REJECT_TIER0_NO_REVERSAL"
-            # Verify TP1 realistic 50%-BE R:R is present
-            r_tp1_chk = calc_trade(
-                entry=100, stop=98, target=106, tp1=103, partial_pct=0.5, fee_bps=20, journal_dir=None,
-            )
-            assert r_tp1_chk["exit_plan"]["realistic_50pct_be_effective_rr"] < r_tp1_chk["exit_plan"]["blended_effective_rr"]
             # Verify audit_all_accounts writes dual-account index + per-account files
             aa = audit_all_accounts(tmp_s100, write_md=True)
             assert (Path(tmp_s100) / AUDIT_MD_NAME).is_file()
@@ -1998,7 +2320,7 @@ def run_self_tests() -> None:
         )
         assert r_after_24h_aplus["gates"]["verdict"] == "PASS"
 
-    print(json.dumps({"self_test": "PASSED", "tests_run": 49}, ensure_ascii=False))
+    print(json.dumps({"self_test": "PASSED", "tests_run": 57}, ensure_ascii=False))
 
 
 def main() -> int:
@@ -2009,18 +2331,35 @@ def main() -> int:
 
     p_trade = sub.add_parser(
         "trade",
-        help="Verify pure futures/perp sizing, net R:R>=2.0 gate, ATR/liquidation safety & 0.8x-1.1x reversal check",
+        help="Verify pure futures/perp sizing, net R:R>=2.0 gate, Short-Term 3-slice cap, ATR/liq safety & 0.8x-1.1x reversal check",
     )
     p_trade.add_argument("--entry", type=float, required=True)
     p_trade.add_argument("--stop", type=float, required=True)
     p_trade.add_argument("--target", type=float, required=True)
     p_trade.add_argument(
+        "--horizon",
+        required=True,
+        choices=list(ACCOUNT_HORIZONS),
+        help="Account ledger switch (REQUIRED): 短线4H | 长线趋势",
+    )
+    p_trade.add_argument(
+        "--symbol",
+        default=None,
+        help="Contract symbol (e.g. BTCUSDT -> <=10x slice cap; ETHUSDT/alt -> <=5x slice cap in 短线4H)",
+    )
+    p_trade.add_argument(
+        "--max-slice-lev",
+        type=float,
+        default=None,
+        help="Optional explicit override for Short-Term 1/3 isolated-slice max leverage",
+    )
+    p_trade.add_argument(
         "--prob",
         type=float,
         default=None,
-        help="Optional empirical path win rate in [0,1] (ONLY from 30+ logged same-strategy trades via audit; NEVER pass superforecasting terminal event prob)",
+        help="Optional empirical path win rate in [0,1] (ONLY from graduated logged same-strategy trades via audit; NEVER pass superforecasting terminal event prob)",
     )
-    p_trade.add_argument("--capital", type=float, default=None, help="Futures combat-pool capital")
+    p_trade.add_argument("--capital", type=float, default=None, help="Futures account capital")
     p_trade.add_argument("--risk-pct", type=float, default=0.01, help="Max loss per trade (default 0.01 = 1%%)")
     p_trade.add_argument("--fee-bps", type=float, default=20.0, help="Round-trip fee+slippage bps (default 20)")
     p_trade.add_argument("--days", type=int, default=0, help="Expected holding days for funding cost")
@@ -2041,29 +2380,17 @@ def main() -> int:
     p_trade.add_argument(
         "--reversal",
         action="store_true",
-        help="Reversal trade after stop-out: auto-reads last loss risk_pct from 实盘流水.csv to enforce 0.8x-1.1x",
-    )
-    p_trade.add_argument(
-        "--tp1",
-        type=float,
-        default=None,
-        help="User-defined structure first target price (replaces mechanical 1.5R/2.0R)",
-    )
-    p_trade.add_argument(
-        "--partial-pct",
-        type=float,
-        default=0.50,
-        help="Fraction of position closed at tp1 (default 0.50 = 50%%; configurable)",
+        help="Reversal trade after stop-out: auto-reads last loss risk_pct from account CSV to enforce 0.8x-1.1x",
     )
     p_trade.add_argument(
         "--journal-dir",
         default=DEFAULT_JOURNAL_DIR,
-        help="Futures journal dir for automatic daily/weekly circuit-breaker & 24h A+ lock check",
+        help="Futures journal dir for automatic daily/weekly circuit-breaker & drawdown lock check",
     )
     p_trade.add_argument(
         "--no-journal-check",
         action="store_true",
-        help="Skip reading 实盘流水.csv guardrails (dry-run / isolated calculation only)",
+        help="Skip reading account CSV guardrails (dry-run / isolated calculation only)",
     )
     p_trade.add_argument("--today", default=None, help="Override date YYYY-MM-DD for guardrail check")
     p_trade.add_argument(
@@ -2075,7 +2402,6 @@ def main() -> int:
     p_trade.add_argument("--min-rr", type=float, default=2.0, help="Hard minimum effective R:R floor (default 2.0)")
     p_trade.add_argument("--tier", choices=["normal", "a_plus"], default="normal", help="Risk tier (a_plus enforces R:R>=2.5)")
     p_trade.add_argument("--strategy", choices=list(VALID_STRATEGIES), default=None, help="Strategy tag for attribution")
-    p_trade.add_argument("--horizon", choices=list(VALID_HORIZONS), default=None, help="Horizon tag: 短线4H | 长线趋势")
     p_trade.add_argument("--reason", default=None, help="1-sentence pre-trade pause reason (structure + not emotional gambling)")
 
     p_sim = sub.add_parser("sim", help="Monte Carlo drawdown, losing-streak & ruin stress test for risk_pct")
@@ -2088,10 +2414,15 @@ def main() -> int:
     p_sim.add_argument("--ruin-dd", type=float, default=0.50, help="Severe drawdown threshold (default 0.50 = 50%%)")
     p_sim.add_argument("--seed", type=int, default=42, help="RNG seed for reproducibility (-1 for random)")
 
-    p_log = sub.add_parser("log", help="Log 1 closed futures trade to 实盘流水.csv & auto-rebuild _实盘归因总览.md")
+    p_log = sub.add_parser("log", help="Log 1 closed futures trade to isolated account CSV & auto-rebuild _实盘归因总览.md")
     p_log.add_argument("--symbol", required=True, help="Contract symbol (e.g. BTCUSDT)")
     p_log.add_argument("--direction", required=True, choices=["LONG", "SHORT", "long", "short"])
-    p_log.add_argument("--horizon", choices=list(VALID_HORIZONS), default="未标注", help="Horizon tag: 短线4H | 长线趋势")
+    p_log.add_argument(
+        "--horizon",
+        required=True,
+        choices=list(ACCOUNT_HORIZONS),
+        help="Account ledger switch (REQUIRED): 短线4H | 长线趋势",
+    )
     p_log.add_argument(
         "--source",
         choices=list(VALID_LOG_SOURCES),
@@ -2120,6 +2451,17 @@ def main() -> int:
     )
     p_log.add_argument("--dir", default=DEFAULT_JOURNAL_DIR, help="Futures journal directory")
     p_log.add_argument("--no-audit", action="store_true", help="Skip auto-rebuilding overview markdowns")
+
+    p_reset = sub.add_parser(
+        "reset",
+        help="Reset Short-Term current-epoch -30%% drawdown & 100-trade counter to 0 after review & level step-down",
+    )
+    p_reset.add_argument("--horizon", choices=["短线4H"], default="短线4H", help="Only 短线4H uses level step-down reset")
+    p_reset.add_argument("--new-capital", type=float, default=None, help="New stepped-down short-term account level (e.g. 1500)")
+    p_reset.add_argument("--note", required=True, help="Review & level step-down note (e.g. '触发-30%%复盘，从3000U降级至1500U重开')")
+    p_reset.add_argument("--date", default=None, help="Optional reset timestamp YYYY-MM-DDTHH:MM")
+    p_reset.add_argument("--dir", default=DEFAULT_JOURNAL_DIR, help="Futures journal directory")
+    p_reset.add_argument("--no-audit", action="store_true", help="Skip auto-rebuilding overview markdowns")
 
     p_aud = sub.add_parser("audit", help="Audit futures journal (both isolated accounts by default, or filter by --horizon)")
     p_aud.add_argument("--dir", default=DEFAULT_JOURNAL_DIR, help="Futures journal directory")
@@ -2157,12 +2499,12 @@ def main() -> int:
                 strategy=args.strategy,
                 prev_risk_pct=args.prev_risk_pct,
                 reversal=args.reversal,
-                tp1=args.tp1,
-                partial_pct=args.partial_pct,
                 journal_dir=None if args.no_journal_check else args.journal_dir,
                 today_str=args.today,
                 reason=args.reason,
                 horizon=args.horizon,
+                symbol=args.symbol,
+                max_slice_lev=args.max_slice_lev,
             )
         elif args.cmd == "sim":
             out = calc_sim(
@@ -2192,6 +2534,15 @@ def main() -> int:
                 tier=args.tier,
                 note=args.note,
                 trade_date=args.date,
+                journal_dir=args.dir,
+                auto_audit=not args.no_audit,
+            )
+        elif args.cmd == "reset":
+            out = reset_account_epoch(
+                horizon=args.horizon,
+                note=args.note,
+                new_capital=args.new_capital,
+                reset_date=args.date,
                 journal_dir=args.dir,
                 auto_audit=not args.no_audit,
             )
